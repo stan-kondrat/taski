@@ -79,5 +79,91 @@ function toggleFold(name) {
   return folded;
 }
 
-Taski.dom = { h, select, applyFolds, toggleFold };
+const WIDTH_KEY = 'taski.sidebar-width';
+const WIDTH_DEFAULT = 240;
+const WIDTH_MIN = 180;
+
+/** The widest the sidebar may get: 600 px, and never more than 60% of the window. */
+function widthMax() {
+  return Math.max(WIDTH_MIN, Math.min(600, Math.round(window.innerWidth * 0.6)));
+}
+
+/**
+ * Make the left sidebar resizable with the handle between it and the page: drag it, use the
+ * arrow keys on it, or double-click to go back to the default. The width is remembered in
+ * this browser (`localStorage`).
+ * @param {HTMLElement | null} handle
+ * @param {HTMLElement | null} sidebar
+ */
+function initSidebarResize(handle, sidebar) {
+  if (!handle || !sidebar) return;
+  const root = document.documentElement;
+  /** @param {number} px @param {boolean} [save] */
+  const apply = (px, save = false) => {
+    const width = Math.min(widthMax(), Math.max(WIDTH_MIN, Math.round(px)));
+    root.style.setProperty('--sidebar-width', `${width}px`);
+    handle.setAttribute('aria-valuenow', String(width));
+    if (save) {
+      try {
+        localStorage.setItem(WIDTH_KEY, String(width));
+      } catch {
+        // private mode: not remembered
+      }
+    }
+    return width;
+  };
+  handle.setAttribute('aria-valuemin', String(WIDTH_MIN));
+  handle.setAttribute('aria-valuemax', String(widthMax()));
+  let saved = NaN;
+  try {
+    saved = Number(localStorage.getItem(WIDTH_KEY));
+  } catch {
+    // private mode: the default width
+  }
+  apply(Number.isFinite(saved) && saved > 0 ? saved : WIDTH_DEFAULT);
+
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+    const left = sidebar.getBoundingClientRect().left;
+    /** @param {PointerEvent} ev */
+    const move = (ev) => apply(ev.clientX - left);
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      document.body.classList.remove('resizing');
+      apply(sidebar.getBoundingClientRect().width, true);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  });
+  handle.addEventListener('keydown', (e) => {
+    const now = sidebar.getBoundingClientRect().width;
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === 'ArrowLeft') apply(now - step, true);
+    else if (e.key === 'ArrowRight') apply(now + step, true);
+    else if (e.key === 'Home') apply(WIDTH_MIN, true);
+    else if (e.key === 'End') apply(widthMax(), true);
+    else return;
+    e.preventDefault();
+  });
+  handle.addEventListener('dblclick', () => {
+    try {
+      localStorage.removeItem(WIDTH_KEY);
+    } catch {
+      // private mode
+    }
+    apply(WIDTH_DEFAULT);
+  });
+  // A smaller window may no longer fit the width that was saved.
+  window.addEventListener('resize', () => {
+    handle.setAttribute('aria-valuemax', String(widthMax()));
+    apply(sidebar.getBoundingClientRect().width);
+  });
+}
+
+Taski.dom = { h, select, applyFolds, toggleFold, initSidebarResize };
 })(window.Taski = window.Taski || {});

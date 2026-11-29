@@ -12,5 +12,6 @@ GitHub, edit it in any editor, or let an AI agent change it.
 
 - [Homelab](./homelab/)
 - [Side business: Invoicely](./side-business/)
+- [Invoicely mobile app](./side-business-mobile/)
 - [Tiny GPT from scratch](./tiny-gpt/)
 - [Taski development](./taski-dev/)

@@ -99,6 +99,23 @@ function milestonesFrom(fields = new Map()) {
 }
 
 /**
+ * A project epic: a theme or feature tasks refer to in their `epic` field. Unlike a
+ * milestone (when), it has no date: it is done when all of its tasks are.
+ * @typedef {Object} Epic
+ * @property {string} name
+ * @property {boolean} listed  In the project README's `epics`, not only used by tasks.
+ */
+
+/**
+ * Epics from the project README's `epics` field, in order: `Auth, Billing`.
+ * @param {Map<string, string>} [fields]  Project README frontmatter.
+ * @returns {Epic[]}
+ */
+function epicsFrom(fields = new Map()) {
+  return [...new Set(splitList(fields.get('epics')))].map((name) => ({ name, listed: true }));
+}
+
+/**
  * The `milestones` field value for a list of milestones.
  * @param {{name: string, due?: string}[]} milestones
  */
@@ -135,6 +152,7 @@ function statusKind(wf, status) {
  * @property {string} priority
  * @property {string} due
  * @property {string} milestone   Name of the project milestone, or empty.
+ * @property {string} epic        Name of the project epic, or empty.
  * @property {string[]} tags
  * @property {{done: number, total: number}} progress
  * @property {RelatedFile[]} files
@@ -188,6 +206,7 @@ function parseTask(path, text, rev, updated = 0) {
     priority: fm.fields.get('priority') || '',
     due: fm.fields.get('due') || '',
     milestone: fm.fields.get('milestone') || '',
+    epic: fm.fields.get('epic') || '',
     tags: (fm.fields.get('tags') || '').split(',').map((t) => t.trim()).filter(Boolean),
     progress: { done: items.filter((i) => i.done).length, total: items.length },
     blockedBy: splitList(fm.fields.get('blocked-by')),
@@ -344,10 +363,10 @@ async function exists(storage, path) {
  * Create a task and link it from the project README's `## Tasks` section.
  * @param {import('./storage/storage.js').Storage} storage
  * @param {import('./projects.js').Project} project
- * @param {{title: string, singleFile?: boolean, status?: string, priority?: string, due?: string, estimate?: string, milestone?: string, tags?: string[], description?: string}} input
+ * @param {{title: string, singleFile?: boolean, status?: string, priority?: string, due?: string, estimate?: string, milestone?: string, epic?: string, tags?: string[], description?: string}} input
  * @returns {Promise<Task>}
  */
-async function createTask(storage, project, { title, singleFile = false, status = '', priority = undefined, due = '', estimate = '', milestone = '', tags = [], description = '' }) {
+async function createTask(storage, project, { title, singleFile = false, status = '', priority = undefined, due = '', estimate = '', milestone = '', epic = '', tags = [], description = '' }) {
   status = status || (project.workflow || DEFAULT_WORKFLOW).initial;
   const base = slugify(title);
   let slug = base;
@@ -364,6 +383,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
   if (estimate) front.push(`estimate: ${estimate}`);
   if (tags.length) front.push(`tags: ${tags.join(', ')}`);
   if (milestone) front.push(`milestone: ${milestone}`);
+  if (epic) front.push(`epic: ${epic}`);
   const text = ['---', ...front, '---', '', `# ${title}`, '', ...(description.trim() ? [description.trim(), ''] : []), ''].join('\n');
   // Always: a single-file task still needs tasks/, which a new project lacks.
   await storage.mkdir(dirname(path));
@@ -381,7 +401,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
 }
 
 Taski.tasks = {
-  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, priorityRank, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, statusKind, statusRank,
+  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, priorityRank, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
   RELATION_FIELDS, linkRelations, isBlocked, parseTask, loadTask, saveTask, setTaskField, setTaskCheck, compareTasks, taskComparator, today, exists, createTask,
 };
 })(window.Taski = window.Taski || {});

@@ -189,6 +189,100 @@ class McpTest(unittest.TestCase):
             with open(os.path.join(base, rel), "w") as f:
                 f.write(text)
 
+    def test_epics_and_sub_projects(self):
+        self.plan()
+        with open(os.path.join(self.root, "alpha", "README.md")) as f:
+            readme = f.read()
+        with open(os.path.join(self.root, "alpha", "README.md"), "w") as f:
+            f.write(readme.replace("milestones: MVP (2026-12-01), Beta\n", "milestones: MVP (2026-12-01), Beta\nepics: Auth, Billing\n"))
+        with open(os.path.join(self.root, "alpha", "tasks", "two", "README.md"), "w") as f:
+            f.write("---\nstatus: doing\nmilestone: MVP\nepic: Auth\n---\n# Two\n")
+        os.makedirs(os.path.join(self.root, "alpha-api", "tasks"))
+        with open(os.path.join(self.root, "alpha-api", "README.md"), "w") as f:
+            f.write("---\ntype: project\nparent: alpha\n---\n# Alpha API\n")
+        with open(os.path.join(self.root, "alpha-api", "tasks", "t.md"), "w") as f:
+            f.write("---\nstatus: done\n---\n# T\n")
+        mcp = self.scoped()
+        err, project = self.call(mcp, "get_project", project="alpha")
+        self.assertFalse(err, project)
+        epics = {e["name"]: e for e in project["epics"]}
+        self.assertEqual((epics["Auth"]["total"], epics["Auth"]["open"], epics["Billing"]["total"]), (1, 1, 0))
+        self.assertIsNone(project["parent"])
+        self.assertEqual([(s["name"], s["total"], s["done"]) for s in project["sub_projects"]], [("alpha-api", 1, 1)])
+        err, sub = self.call(mcp, "get_project", project="alpha-api")
+        self.assertEqual((sub["parent"], sub["sub_projects"]), ("alpha", []))
+        err, listed = self.call(mcp, "list_projects")
+        self.assertEqual({p["name"]: p["parent"] for p in listed["projects"]}["alpha-api"], "alpha")
+        err, tasks = self.call(mcp, "list_tasks", project="alpha", epic="Auth")
+        self.assertEqual([t["title"] for t in tasks["tasks"]], ["Two"])
+        # a task joins a listed epic, keeps other lines, and the epic can be cleared
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/one.md", fields={"epic": "Billing"})
+        self.assertFalse(err, task)
+        self.assertEqual(task["epic"], "Billing")
+        self.assertIn("epic: Billing", self.slurp(os.path.join(self.root, "alpha", "tasks", "one.md")))
+        err, message = self.call(mcp, "update_task", path="alpha/tasks/one.md", fields={"epic": "Nope"})
+        self.assertTrue(err)
+        self.assertIn("epics:", message)
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/one.md", fields={"epic": None})
+        self.assertNotIn("epic", self.slurp(os.path.join(self.root, "alpha", "tasks", "one.md")))
+        err, created = self.call(mcp, "create_task", project="alpha", title="Login", epic="Auth")
+        self.assertFalse(err, created)
+        self.assertIn("epic: Auth\n", self.slurp(os.path.join(self.root, "alpha", "tasks", "login.md")))
+        self.assertTrue(self.call(mcp, "create_task", project="alpha", title="Bad", epic="Nope")[0])
+
+    def test_sub_projects_inherit_milestones_and_epics(self):
+        self.plan()
+        os.makedirs(os.path.join(self.root, "alpha-api", "tasks"))
+        with open(os.path.join(self.root, "alpha-api", "README.md"), "w") as f:
+            f.write("---\ntype: project\nparent: alpha\nmilestones: v1\n---\n# Alpha API\n")
+        for name, fields in (("a", "milestone: MVP"), ("b", "milestone: MVP\nstatus: done"), ("c", "milestone: v1"), ("d", "")):
+            with open(os.path.join(self.root, "alpha-api", "tasks", name + ".md"), "w") as f:
+                f.write("---\n%s\n---\n# Task %s\n" % (fields, name))
+        mcp = self.scoped()
+        # the child sees MVP and Beta from its parent, and keeps its own v1
+        err, child = self.call(mcp, "get_project", project="alpha-api")
+        self.assertFalse(err, child)
+        inherited = {m["name"]: m for m in child["milestones"] if m.get("inherited_from")}
+        self.assertEqual((sorted(inherited), inherited["MVP"]["inherited_from"]), (["Beta", "MVP"], "alpha"))
+        self.assertEqual([m["name"] for m in child["milestones"] if not m.get("inherited_from")], ["v1"])
+        # the parent's MVP counts its own two tasks and the child's two: 4 in total, 2 done (one, b)
+        err, parent = self.call(mcp, "get_project", project="alpha")
+        mvp = {m["name"]: m for m in parent["milestones"]}["MVP"]
+        self.assertEqual((mvp["total"], mvp["done"], mvp["from_sub_projects"]), (4, 2, 2))
+        self.assertNotIn("v1", [m["name"] for m in parent["milestones"] if m["listed"]])
+        # a child task may use an inherited name; unknown names are refused and say where they looked
+        err, task = self.call(mcp, "update_task", path="alpha-api/tasks/d.md", fields={"milestone": "Beta"})
+        self.assertFalse(err, task)
+        err, message = self.call(mcp, "update_task", path="alpha-api/tasks/d.md", fields={"milestone": "Nope"})
+        self.assertTrue(err)
+        self.assertIn("parent projects", message)
+        err, made = self.call(mcp, "create_task", project="alpha-api", title="Via parent", milestone="MVP")
+        self.assertFalse(err, made)
+        # list_tasks: the parent's own tasks, or with the flag those of its sub-projects that count for the milestone
+        err, own = self.call(mcp, "list_tasks", project="alpha", milestone="MVP")
+        self.assertEqual(own["count"], 2)
+        err, rolled = self.call(mcp, "list_tasks", project="alpha", milestone="MVP", include_sub_projects=True)
+        self.assertEqual(sorted(t["title"] for t in rolled["tasks"]), ["One", "Task a", "Task b", "Two", "Via parent"])
+        err, rolled = self.call(mcp, "list_tasks", project="alpha", milestone="v1", include_sub_projects=True)
+        self.assertEqual(rolled["count"], 0)
+
+    def test_scoped_endpoint_includes_sub_projects(self):
+        self.plan()
+        for name, parent in (("alpha-api", "alpha"), ("alpha-api-deep", "alpha-api"), ("gamma", "")):
+            os.makedirs(os.path.join(self.root, name, "tasks"), exist_ok=True)
+            with open(os.path.join(self.root, name, "README.md"), "w") as f:
+                f.write("---\ntype: project\n%s---\n# %s\n" % ("parent: %s\n" % parent if parent else "", name))
+        ws = server.Workspace(self.root)
+        self.assertEqual(ws.narrowed("alpha").projects, ("alpha", "alpha-api", "alpha-api-deep"))
+        self.assertEqual(ws.narrowed("alpha-api").projects, ("alpha-api", "alpha-api-deep"))
+        self.assertEqual(ws.narrowed("gamma").projects, ("gamma",))
+        # only allowed projects count: a workspace limited to alpha and gamma does not reach the sub-projects
+        self.assertEqual(server.Workspace(self.root, ["alpha", "gamma"]).narrowed("alpha").projects, ("alpha",))
+        err, listed = self.call(server.McpServer(ws.narrowed("alpha")), "list_projects")
+        self.assertEqual([p["name"] for p in listed["projects"]], ["alpha", "alpha-api", "alpha-api-deep"])
+        # outside the scope stays out
+        self.assertEqual([p for p in ws.narrowed("alpha").projects if p == "gamma"], [])
+
     def test_get_project_and_list_tasks(self):
         self.plan()
         mcp = self.scoped()

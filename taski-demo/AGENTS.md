@@ -20,11 +20,12 @@ no nesting, no multi-line values, no duplicate keys.
 | `created`  | `YYYY-MM-DD`                                  |
 | `tags`     | task labels, comma-separated                  |
 | `milestone`| task: one of the project's `milestones`       |
+| `epic`     | task: one of the project's `epics`             |
 | `blocked-by` | task: tasks that must finish first, comma-separated |
 | `blocks`   | task: tasks that wait for this one, comma-separated |
 | `related`  | task: tasks that are related, comma-separated |
 
-A project README may set its own task statuses, labels, priorities and milestones:
+A project README may set its own task statuses, labels, priorities, milestones and epics, and name a parent project:
 
 | key               | meaning                                                         |
 |-------------------|-----------------------------------------------------------------|
@@ -34,6 +35,8 @@ A project README may set its own task statuses, labels, priorities and milestone
 | `labels`          | suggested task labels, comma-separated                          |
 | `priorities`      | the project's priorities, highest first (default `high, normal, low`) |
 | `milestones`      | the project's milestones in order, each with an optional `(YYYY-MM-DD)` date |
+| `epics`           | the project's epics, comma-separated, no dates                  |
+| `parent`          | folder name of the project this one is a sub-project of         |
 
 ```
 statuses: backlog, todo, doing, review, done, cancelled
@@ -41,13 +44,19 @@ active-statuses: doing, review
 labels: bug, idea, research
 priorities: urgent, high, medium, low
 milestones: MVP (2026-12-01), Beta, 1.0
+epics: Auth, Billing
 ```
 
 Without `statuses` a project uses `todo doing blocked done cancelled`. Use only the
 project's statuses in its tasks. New tasks start in the first status that is neither
 active nor closed. A task's `milestone` must be one of the project's `milestones`; to
-add a milestone, add it to the project README first. The same goes for `priority` and
-`priorities`; a task may also have no priority, which ranks after all of them.
+add a milestone, add it to the project README first. The same goes for `epic` and `epics`, and
+for `priority` and `priorities`; a task may also have no priority, which ranks after all of them.
+
+A milestone says when (a delivery checkpoint), an epic says what (a theme or feature); a task has
+at most one of each. A sub-project is a normal project folder whose README says `parent: <folder>`;
+it keeps its own statuses, milestones and epics, and its tasks may also use the milestones and
+epics of its parent projects (the project's own lists are checked first, then each parent's).
 
 The first `# Heading` is the title. Everything else is free Markdown. Checklists use
 `- [ ]` and `- [x]`.

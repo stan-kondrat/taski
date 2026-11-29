@@ -70,16 +70,16 @@ agent can read and edit the same workspace. The agent gets the same limits as th
 
 | Tool | What it does |
 |------|--------------|
-| `list_projects` | The project folders the agent may use. |
-| `get_project` | A project's statuses, labels, priorities (highest first) and milestones with progress (done of total). |
-| `list_tasks` | Tasks with status, priority, due date, milestone, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
-| `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, tags and relations. |
-| `update_task` | Change `status`, `priority`, `due`, `milestone`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
+| `list_projects` | The project folders the agent may use, each with its `parent` when it is a sub-project. |
+| `get_project` | A project's statuses, labels, priorities (highest first), milestones and epics with progress (done of total), and its `parent` project and `sub_projects`. |
+| `list_tasks` | Tasks with status, priority, due date, milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
+| `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, epic, tags and relations. |
+| `update_task` | Change `status`, `priority`, `due`, `milestone`, `epic`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
 | `list_files` | Files and folders of a folder, or the whole tree with `recursive`. Each file has `size`, `updated_at` (UTC), `revision` and, with `hash`, `sha256`; `since` lists only files updated at or after a time. See [Catching up](#catching-up). |
 | `read_file`, `write_file`, `make_folder`, `move_file`, `delete_file` | Plain file access for everything else. |
 
 `create_task` and `update_task` check values against the project: a status must be one of its
-`statuses`, a priority one of its `priorities`, a milestone one of its `milestones`, a date a real `YYYY-MM-DD`. A refusal says
+`statuses`, a priority one of its `priorities`, a milestone one of its `milestones`, an epic one of its `epics`, a date a real `YYYY-MM-DD`. A refusal says
 what is allowed, so the agent can correct itself. `write_file` and `update_task` refuse to
 overwrite a file that changed since the agent read it (the `revision` from `read_file` or
 `list_tasks`). Every tool carries MCP annotations (read-only, destructive, idempotent) so
@@ -194,6 +194,9 @@ taski.html#/?storage=folder&path=projects/2026
 taski.html#/?storage=drive&path=Work/taski
 ```
 
+Drag the edge of the left sidebar to resize it (arrow keys work on the handle, double-click resets);
+the width is remembered in this browser.
+
 In the sidebar, the small “enter” icon next to a project (shown on hover) sets `project=`; the “exit” icon
 on the focused project removes it.
 
@@ -280,7 +283,7 @@ tags: kubernetes, raspberry-pi
 - Frontmatter is a strict subset of YAML: one `key: value` per line, no nesting.
 - `status`: `todo`, `doing`, `blocked`, `done`, `cancelled`, unless the project sets its own
   (below). `priority`: one of the project's priorities (below), or none. Dates: `YYYY-MM-DD`. `tags`: the task's labels.
-  `milestone`: one of the project's milestones (below).
+  `milestone`: one of the project's milestones (below). `epic`: one of the project's epics (below).
 - `blocked-by`, `blocks`, `related`: relations to other tasks, comma-separated, as in Linear. A
   name is a task's file or folder name (`fix-login`), or `project/name` for another project's
   task. Write a relation on either task and Taski shows it on both: `blocks: B` on A means the
@@ -290,7 +293,7 @@ tags: kubernetes, raspberry-pi
 - `## Files` in a task or project README links its documents: relative paths or URLs.
   Taski lists them with previews, next to unlinked files it finds in the same folder.
 
-### Project statuses, labels, priorities and milestones
+### Project statuses, labels, priorities, milestones, epics and sub-projects
 
 Each project can have its own workflow, set in its README frontmatter (or under
 **Settings** on the project page):
@@ -305,6 +308,8 @@ closed-statuses: done, cancelled
 labels: bug, idea, research
 priorities: urgent, high, medium, low
 milestones: MVP (2026-12-01), Beta, 1.0
+epics: Auth, Billing, Onboarding
+parent: other-project
 ---
 ```
 
@@ -320,8 +325,40 @@ milestones: MVP (2026-12-01), Beta, 1.0
   tasks hold but the list lacks is kept and offered under **Settings** to move.
 - `milestones` are the project's milestones in order, each with an optional date in
   brackets. A task joins one with `milestone: MVP`. The project page shows each milestone's
-  progress and filters by it; the sidebar lists them under their project; the overview shows
-  each project's next unfinished milestone.
+  progress and filters by it; while a project is open, the left sidebar lists its milestones (own and
+  inherited) as blocks with a progress bar in a **Milestones** section below the whole project list (the open
+  project's own, a sub-project's when that is the one open), as the filter; every sidebar line shows three numbers, backlog / todo / in-progress
+  tasks, when the project has those three statuses, else one number, its unfinished tasks; the overview shows each project's next unfinished
+  milestone.
+- `epics` are the project's epics, comma-separated, without dates. A task joins one with
+  `epic: Auth`. A milestone says *when* (a delivery checkpoint, ordered, with a date); an epic
+  says *what* (a theme or large feature, done when all its tasks are). A task has at most one of
+  each, and an epic can span several milestones. While a project is open, the left sidebar lists its
+  epics (own and inherited) as blocks with a progress bar, between the project list and the
+  milestones, as the filter; the task page, list and board show an epic as a chip.
+- `parent` makes the project a sub-project of the project in that folder (`parent: side-business`).
+  A sub-project is a full project: its own statuses, labels, priorities, milestones and epics,
+  and its own tasks. It is listed under its parent in the sidebar, as a card with progress on the
+  parent's project page, and with a `↳ parent` tag on the overview. Its address names the parents:
+  `#/p/getpropertydone/product`, a task `#/t/getpropertydone/product/tasks/x.md`, and focusing it gives
+  `project=getpropertydone/product`; the files stay in the flat folder `product/`, and older addresses
+  with just `product/…` still open and are rewritten to this form. Everything to add or change
+  sub-projects is in the project's **Settings** tab: the **Parent project** picker, and a
+  **Sub-projects** block to add a new one, attach an existing project or detach one. A missing parent, or one that would make a cycle, is
+  ignored and the project stays at the top level.
+- A sub-project can use its parents' milestones and epics as well as its own: a task there may
+  say `milestone: M1` when the parent lists `M1` (the nearest list wins, and the pickers and
+  `update_task` accept both). The parent's progress for `M1` counts its own tasks plus the
+  sub-projects' tasks that use it, each by its own project's statuses; the parent's project page
+  also lists those tasks (see **Scope** below).
+  `get_project` marks inherited names with `inherited_from` and counts the sub-projects' share as
+  `from_sub_projects`; `list_tasks` takes `include_sub_projects`.
+- **Scope.** The page of a project with sub-projects lists its own tasks and its sub-projects' (each
+  with its project's name), or only its own. The project's own row in the sidebar opens the first
+  (the default, with the numbers of all of them); the row that starts its sub-project list, **Only
+  root project**, opens the second. The choice is in the address as
+  `scope=own` (`taski.html#/p/eclogite?scope=own`), so a link or a reload keeps it; the milestone
+  and epic filters and the tabs keep it too. Filters, counts, the board and the graph follow it.
 - `status: archived` (the **Archive** button on the project page) folds a project away under
   **Archived** in the sidebar and the overview and leaves its tasks out of Focus. Its files stay
   as they are; **Unarchive** makes it active again.

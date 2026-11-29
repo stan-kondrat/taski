@@ -15,9 +15,9 @@ const { scopedStorage } = Taski.scoped;
 const { supported: pickedSupported, pickedStorage, chooseFolderFiles } = Taski.picked;
 const { ConflictError } = Taski.storage;
 const { createTask, linkRelations, loadTask, saveTask, setTaskCheck, setTaskField } = Taski.tasks;
-const { h, applyFolds, toggleFold } = Taski.dom;
+const { h, applyFolds, initSidebarResize, toggleFold } = Taski.dom;
 const hashLink = Taski.hashlink;
-const { fileHref, fileView, isOpen, overviewView, projectHref, projectView, taskHref, taskView } = Taski.views;
+const { NO_MILESTONE, fileHref, fileView, isOpen, milestoneProgress, overviewView, projectFromUrl, projectHref, projectView, setUrlProjects, taskHref, taskView, urlPrefix } = Taski.views;
 
 const main = /** @type {HTMLElement} */ (document.getElementById('main'));
 const sidebar = /** @type {HTMLElement} */ (document.getElementById('sidebar'));
@@ -105,7 +105,7 @@ function showError(e) {
  * @param {Link} link
  */
 function setUrlParams(link) {
-  session = { storage: link.storage, path: link.path || '', project: focusProject };
+  session = { storage: link.storage, path: link.path || '', project: focusProject ? urlPrefix(focusProject) : '' };
   const params = new URLSearchParams(location.search);
   for (const k of hashLink.SESSION_KEYS) params.delete(k);
   const query = params.toString();
@@ -149,8 +149,9 @@ async function connect(s, link) {
  *   files    same, read-only, for browsers that can't edit folders (Safari, Firefox)
  *   drive    folder in My Drive (default: taski)
  *
- *   project  show only this project, e.g. `jsbedded`; without it, all projects
+ *   project  show only this project, e.g. `jsbedded` (a sub-project with its parents: `getpropertydone/product`); without it, all projects
  *   tab      tab of the open project or task (tasks, files, settings, about)
+ *   scope    `own`: a project with sub-projects lists only its own tasks (default: its sub-projects' too)
  *
  * `http` and `server` open right away. `folder`, `files` and `drive` need a click, so the
  * start screen opens with that choice first and the path filled in; a folder
@@ -473,6 +474,7 @@ async function refresh() {
     return;
   }
   allProjects = workspace.projects;
+  syncUrlProjects();
   applyFocus();
   if (storage.grantAccess && (workspace.warnings.length || workspace.projects.some((p) => p.warnings.length))) {
     workspace.warnings.unshift('Google Drive shows Taski only the files it created and the ones you added. Use “Add from Drive” to add existing files and folders, including the folders they are in.');
@@ -484,10 +486,48 @@ async function refresh() {
 /** Every project of the loaded workspace, before `project=` narrows the list. @type {import('./projects.js').Project[]} */
 let allProjects = [];
 
-/** Show only `focusProject` (or all projects when it is empty). */
+/**
+ * Addresses name a sub-project with its parents (`getpropertydone/product`) in the route and in
+ * `project=`; the folders stay flat. Tell the views which folder has which parents, read a
+ * `project=` given that way, and write it in that form.
+ */
+function syncUrlProjects() {
+  const tree = Taski.projects.projectTree(allProjects);
+  setUrlProjects(allProjects.map((p) => {
+    /** @type {string[]} */
+    const chain = [];
+    for (let q = /** @type {import('./projects.js').Project | null} */ (p); q; q = tree.parentOf(q)) chain.unshift(q.path);
+    return { path: p.path, prefix: chain.join('/') };
+  }));
+  if (focusProject) {
+    const hit = projectFromUrl(focusProject);
+    if (hit && !hit.rest) focusProject = hit.path;
+  }
+  if (!session) return;
+  session.project = focusProject ? urlPrefix(focusProject) : '';
+  try {
+    history.replaceState(null, '', location.pathname + location.search + hashLink.apply(location.hash, session));
+  } catch {
+    // file:// in some browsers: the address stays as it was.
+  }
+}
+
+/** The project at `path` and every sub-project below it, at any depth. */
+function withSubProjects(path) {
+  const tree = Taski.projects.projectTree(allProjects);
+  const root = allProjects.find((p) => p.path === path);
+  /** @type {import('./projects.js').Project[]} */
+  const out = [];
+  /** @type {(p: import('./projects.js').Project) => void} */
+  const walk = (p) => { out.push(p); tree.children(p).forEach(walk); };
+  if (root) walk(root);
+  return out;
+}
+
+/** Show only `focusProject` and its sub-projects (or all projects when it is empty). */
 function applyFocus() {
   if (!workspace) return;
-  workspace.projects = focusProject ? allProjects.filter((p) => p.path === focusProject) : allProjects;
+  workspace.projects = focusProject ? withSubProjects(focusProject) : allProjects;
   if (!focusProject) return;
   if (!workspace.projects.length) {
     workspace.warnings.unshift(`Project “${focusProject}” was not found, so nothing is shown. Remove project= from the address to see all projects.`);
@@ -510,7 +550,7 @@ function applyFocus() {
  */
 function setFocus(path) {
   focusProject = path;
-  if (session) session.project = path;
+  if (session) session.project = path ? urlPrefix(path) : '';
   applyFocus();
   const target = path ? projectHref(path) : '';
   if (target && hashLink.strip(location.hash) !== target) {
@@ -530,27 +570,26 @@ const ICON_ENTER = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" 
 const ICON_EXIT = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3H4a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h2M10 5l3 3-3 3M13 8H6"/></svg>';
 
 /**
- * Projects with their milestones as a second level; archived projects are
+ * Projects with their sub-projects nested below them; archived projects are
  * folded away at the bottom.
  */
 function renderSidebar() {
   if (!workspace) return;
   const here = decodeURIComponent(location.hash).split('?')[0];
   const c = ctx();
+  const tree = Taski.projects.projectTree(workspace.projects);
+  // Which tasks a parent project shows: `own` (only its own) or, by default, those of its sub-projects too. Kept in the address.
+  const scope = hashLink.parse(location.hash).params.get('scope') === 'own' ? 'own' : 'all';
+  /** Every task below a project, each with its project. @type {(p: import('./projects.js').Project) => {task: import('./tasks.js').Task, project: import('./projects.js').Project}[]} */
+  const belowTasks = (p) => tree.children(p).flatMap((k) => [...k.tasks.map((task) => ({ task, project: k })), ...belowTasks(k)]);
+  // On the project's own page or one of its tasks; a sub-project's pages do not count for its parent.
+  const inProject = (/** @type {import('./projects.js').Project} */ p) => here === `#/p/${p.path}` || here.startsWith(`#/p/${p.path}/`) || p.tasks.some((t) => here === `#/t/${t.path}`);
+  /** @type {(p: import('./projects.js').Project) => boolean} */
+  const inside = (p) => tree.children(p).some((k) => inProject(k) || inside(k));
   const projectItem = (/** @type {import('./projects.js').Project} */ p) => {
-    const open = p.tasks.filter((t) => isOpen(t, p)).length;
-    const atProject = here === `#/p/${p.path}`;
-    const on = here.startsWith(`#/p/${p.path}`) || p.tasks.some((t) => here === `#/t/${t.path}`);
-    const picked = listUi.get(p.path)?.milestone || '';
-    const milestones = p.status === 'archived' ? [] : p.milestones.map((m) => {
-      const tasks = p.tasks.filter((t) => t.milestone === m.name);
-      const left = tasks.filter((t) => isOpen(t, p)).length;
-      const cls = [atProject && picked === m.name ? 'on' : '', tasks.length && !left ? 'reached' : ''].join(' ');
-      return h('li', null, h('a', {
-        href: projectHref(p.path), class: cls, title: m.due ? `${m.name} · ${m.due}` : m.name,
-        onclick: (/** @type {Event} */ e) => { e.preventDefault(); c.showMilestone(p, m.name); },
-      }, h('span', null, m.name), left ? h('span.count', null, left) : null));
-    });
+    const kids = tree.children(p);
+    // A project with sub-projects starts that list with two rows that pick which tasks its page shows.
+    const subProjects = kids.length ? h('ul.subprojects', null, scopeRow(p), kids.map(projectItem)) : null;
     const focused = focusProject === p.path;
     // Nothing to narrow down when there is only one project, unless it is already narrowed.
     const canFocus = focused || allProjects.length > 1;
@@ -561,22 +600,109 @@ function renderSidebar() {
       'aria-pressed': focused ? 'true' : 'false',
       onclick: () => setFocus(focused ? '' : p.path),
     }) : null;
-    return h(`li${canFocus ? '.has-focus' : ''}`, null,
-      h('a', {
-        href: projectHref(p.path), class: on && !(atProject && picked) ? 'on' : on ? 'within' : '',
-        // The project link shows all of its tasks again.
-        onclick: () => { if (picked && atProject) c.showMilestone(p, ''); else if (picked) uiFor(p.path).milestone = ''; },
-      }, h('span', null, p.title), open ? h('span.count', null, open) : null),
-      focusBtn,
-      milestones.length ? h('ul.milestones', null, milestones) : null);
+    // One row: the name, then the "enter" icon, then the numbers, so the icon sits right before them.
+    const link = h('a', { href: projectHref(p.path) }, h('span', null, p.title));
+    // With sub-projects this row is "all tasks" (its own and theirs); the row below it is "only root project",
+    // and takes the highlight while that scope is picked.
+    const ownScope = kids.length > 0 && here === `#/p/${p.path}` && scope === 'own';
+    const row = h('div.row', {
+      class: inProject(p) ? (ownScope ? 'within' : 'on') : inside(p) ? 'within' : '',
+      // The numbers are not a link of their own: a click on the row's empty space opens the project.
+      onclick: (/** @type {Event} */ e) => { if (!(/** @type {HTMLElement} */ (e.target)).closest('a, button')) link.click(); },
+    }, link, focusBtn, countCell(p, [...p.tasks.map((task) => ({ task, project: p })), ...belowTasks(p)]));
+    return h('li', null, row, subProjects);
   };
-  const live = workspace.projects.filter((p) => p.status !== 'archived');
-  const archived = workspace.projects.filter((p) => p.status === 'archived');
+  /** The statuses a sidebar line counts, when the project has all of them. */
+  const TRIPLE = ['backlog', 'todo', 'in-progress'];
+  const hasTriple = (/** @type {import('./projects.js').Project} */ p) => TRIPLE.every((s) => p.workflow.statuses.includes(s));
+  /**
+   * The numbers beside a sidebar line: backlog / todo / in-progress tasks when the project has
+   * those statuses, else one number, the tasks that are not finished.
+   * @param {import('./projects.js').Project} p  The project the line belongs to.
+   * @param {{task: import('./tasks.js').Task, project: import('./projects.js').Project}[]} items
+   */
+  const countCell = (p, items) => {
+    if (!hasTriple(p)) {
+      const open = items.filter((x) => isOpen(x.task, x.project)).length;
+      return open ? h('span.count', null, open) : null;
+    }
+    const n = TRIPLE.map((s) => items.filter((x) => x.task.status === s).length);
+    if (!n.some(Boolean)) return null;
+    return h('span.count.triple', { title: `${TRIPLE.join(' / ')}: ${n.join(' / ')}` },
+      n.map((v, i) => h(`span${v ? '' : '.zero'}${i === 2 && v ? '.doing' : ''}`, null, v)));
+  };
+  /**
+   * The open project's milestones or epics as blocks of their own, below the whole project tree:
+   * the name (and a milestone's date), a progress bar, and the numbers. Pick one to filter the
+   * project's tasks, pick it again to clear. Epics come first, then milestones.
+   * @param {import('./projects.js').Project} p
+   * @param {'milestone' | 'epic'} kind
+   * @param {boolean} named  Name the project in the heading.
+   */
+  const planSection = (p, kind, named) => {
+    const all = kind === 'milestone' ? Taski.projects.milestonesOf(p) : Taski.projects.epicsOf(p);
+    if (!all.length) return null;
+    const mine = listUi.get(p.path);
+    const picked = here === `#/p/${p.path}` ? (kind === 'milestone' ? mine?.milestone : mine?.epic) || '' : '';
+    const pick = (/** @type {string} */ name) => (kind === 'milestone' ? c.showMilestone : c.showEpic)(p, picked === name ? '' : name);
+    const now = Taski.tasks.today();
+    /** @type {(name: string, label: string, title: string, items: {task: import('./tasks.js').Task, project: import('./projects.js').Project}[], opts?: {due?: string, bar?: boolean}) => HTMLElement} */
+    const card = (name, label, title, items, opts = {}) => {
+      const total = items.length;
+      const done = items.filter((x) => !isOpen(x.task, x.project)).length;
+      const reached = opts.bar && total > 0 && done === total;
+      const overdue = opts.due && !reached && opts.due < now;
+      return h('a.ms-card', {
+        href: projectHref(p.path), title: opts.bar ? `${title} · ${done}/${total} done` : title, class: [`ms-${kind}`, picked === name ? 'on' : '', reached ? 'reached' : ''].join(' '),
+        onclick: (/** @type {Event} */ e) => { e.preventDefault(); pick(name); },
+      },
+      h('span.ms-head', null, h('span.ms-name', null, label),
+        opts.due ? h(`span.ms-due${overdue ? '.overdue' : ''}`, { title: 'Milestone date' }, opts.due) : null),
+      opts.bar ? h('span.ms-bar', { 'aria-hidden': 'true' }, h('span', { style: `width:${total ? Math.round((done / total) * 100) : 0}%` })) : null,
+      h('span.ms-foot', null, opts.bar ? h('span.ms-done', null, total ? `${done}/${total} done` : 'no tasks') : h('span'), countCell(p, items) || h('span')));
+    };
+    const cards = all.map((m) => {
+      const from = 'from' in m ? ` (${kind} of ${m.from})` : '';
+      const due = 'due' in m ? m.due : '';
+      return card(m.name, 'from' in m ? `${m.name} ↑` : m.name, `${m.name}${due ? ` · ${due}` : ''}${from}`,
+        Taski.projects.groupTasks(p, kind, m.name), { due, bar: true });
+    });
+    const none = p.tasks.filter((t) => !t[kind] && isOpen(t, p)).map((task) => ({ task, project: p }));
+    if (none.length) {
+      const el = card(NO_MILESTONE, kind === 'milestone' ? 'No milestone' : 'No epic', `Tasks without ${kind === 'milestone' ? 'a milestone' : 'an epic'}`, none);
+      el.classList.add('none');
+      cards.push(el);
+    }
+    return h(`div.side-section.${kind}s`, null,
+      h('h4.side-title', null, kind === 'milestone' ? 'Milestones' : 'Epics', named ? h('span.side-of', null, p.title) : null), cards);
+  };
+  /**
+   * The page of a project with sub-projects lists its own tasks and its sub-projects' (what the project's
+   * own row opens), or only its own: this row. The choice is the `scope` in the address.
+   * @param {import('./projects.js').Project} p
+   */
+  const scopeRow = (p) => {
+    const here = decodeURIComponent(location.hash).split('?')[0];
+    const on = here === `#/p/${p.path}` && scope === 'own';
+    const link = h('a', { href: projectHref(p.path, '', 'own') }, h('span', null, 'Only root project'));
+    return h('li.scope', null, h('div.row', {
+      class: on ? 'on' : '', title: `Only ${p.title}'s own tasks, without its sub-projects`,
+      onclick: (/** @type {Event} */ e) => { if (!(/** @type {HTMLElement} */ (e.target)).closest('a')) link.click(); },
+    }, link, countCell(p, p.tasks.map((task) => ({ task, project: p })))));
+  };
+  const live = tree.roots.filter((p) => p.status !== 'archived');
+  const archived = tree.roots.filter((p) => p.status === 'archived');
+  const openProject = workspace.projects.find((p) => p.status !== 'archived' && inProject(p));
+  const openEpics = openProject ? planSection(openProject, 'epic', true) : null;
+  const openMilestones = openProject ? planSection(openProject, 'milestone', !openEpics) : null;
   sidebar.replaceChildren(
     h('a.home', { href: '#/', class: here === '' || here === '#/' ? 'on' : '' }, workspace.title),
     h('ul', null, live.map(projectItem)),
+    // The open project's epics and milestones, apart from the tree: a sub-project's own when it is the one open.
+    ...(openEpics ? [openEpics] : []),
+    ...(openMilestones ? [openMilestones] : []),
     ...(archived.length
-      ? [h('details.archived', { open: archived.some((p) => here.startsWith(`#/p/${p.path}`) || p.tasks.some((t) => here === `#/t/${t.path}`)) || null },
+      ? [h('details.archived', { open: archived.some((p) => inProject(p) || inside(p)) || null },
           h('summary', null, 'Archived', h('span.count', null, archived.length)),
           h('ul', null, archived.map(projectItem)))]
       : []));
@@ -621,9 +747,9 @@ function ctx() {
         showError(e);
       }
     },
-    createProject: async (title) => {
+    createProject: async (title, parent = '') => {
       try {
-        const slug = await createProject(/** @type {any} */ (storage), /** @type {any} */ (workspace), title);
+        const slug = await createProject(/** @type {any} */ (storage), /** @type {any} */ (workspace), title, parent);
         await refreshData();
         location.hash = projectHref(slug);
       } catch (e) {
@@ -692,6 +818,10 @@ function ctx() {
       uiFor(project.path).milestone = milestone;
       showProject(project.path);
     },
+    showEpic: (project, epic) => {
+      uiFor(project.path).epic = epic;
+      showProject(project.path);
+    },
     saveFile: async (path, text, rev) => {
       try {
         await /** @type {any} */ (storage).write(path, text, { rev });
@@ -708,8 +838,12 @@ function ctx() {
 
 /** Open a project page, or redraw it after its filters changed. @param {string} path */
 function showProject(path) {
-  if (hashLink.strip(location.hash) !== projectHref(path)) {
-    location.hash = projectHref(path);
+  // Staying on the same project keeps its `scope` (own / all) from the address.
+  const here = hashLink.parse(location.hash);
+  const same = here.route === projectHref(path).slice(1).split('?')[0];
+  const target = projectHref(path, '', same && here.params.get('scope') === 'own' ? 'own' : '');
+  if (hashLink.strip(location.hash) !== target) {
+    location.hash = target;
     return;
   }
   renderSidebar();
@@ -719,6 +853,9 @@ function showProject(path) {
 async function refreshData() {
   if (!storage) return;
   workspace = await loadWorkspace(storage);
+  allProjects = workspace.projects;
+  syncUrlProjects();
+  applyFocus();
   renderSidebar();
 }
 
@@ -751,6 +888,24 @@ async function route() {
     location.hash = '#/';
     return;
   }
+  // A project or task address starts with the project's parents: `getpropertydone/product/tasks/x.md`.
+  // Older addresses with the plain folder (`product/tasks/x.md`) still open.
+  if (kind === 'p' || kind === 't') {
+    const hit = projectFromUrl(path);
+    if (hit && kind === 'p' && !hit.rest) path = hit.path;
+    else if (hit && kind === 't' && hit.rest) path = `${hit.path}/${hit.rest}`;
+  }
+  /** Show the address in its current form (an older one is rewritten without adding a history entry). @param {string} href */
+  const canonical = (href) => {
+    const wanted = href.slice(1).split('?')[0];
+    const now = hashPath.startsWith('/') ? hashPath : `/${hashPath}`;
+    if (decodeURIComponent(now) === decodeURIComponent(wanted)) return;
+    try {
+      history.replaceState(null, '', `${location.pathname}${location.search}#${wanted}${hashQuery ? `?${hashQuery}` : ''}`);
+    } catch {
+      // file:// in some browsers: the address stays as it was.
+    }
+  };
   const c = ctx();
   const editUi = { editing, setEditing, tab };
   /** @type {HTMLElement} */
@@ -759,8 +914,10 @@ async function route() {
   if (kind === 'p') {
     const project = workspace.projects.find((p) => p.path === path);
     if (!project) return notFound(path);
+    canonical(projectHref(path));
     const ui = uiFor(path);
     ui.tab = tab === 'files' || tab === 'settings' || tab === 'about' ? tab : 'tasks';
+    ui.scope = new URLSearchParams(hashQuery).get('scope') === 'own' ? 'own' : 'all';
     view = projectView(c, project, ui);
     document.title = `${project.title} · Taski`;
   } else if (kind === 't') {
@@ -773,6 +930,7 @@ async function route() {
         return notFound(path);
       }
     }
+    canonical(taskHref(task.path));
     view = taskView(c, task, project, editUi);
     document.title = `${task.title} · Taski`;
   } else if (kind === 'f') {
@@ -823,6 +981,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 applyFolds();
+initSidebarResize(document.getElementById('sidebar-resizer'), document.getElementById('sidebar'));
 document.getElementById('fold-left')?.addEventListener('click', () => toggleFold('left'));
 document.getElementById('refresh')?.addEventListener('click', () => refresh().then(() => notify('Refreshed')));
 document.getElementById('grant')?.addEventListener('click', async () => {

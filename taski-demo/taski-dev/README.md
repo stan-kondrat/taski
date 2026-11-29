@@ -5,6 +5,7 @@ statuses: backlog, todo, doing, review, done, cancelled
 active-statuses: doing, review
 labels: ui, format, drive, deploy, release
 milestones: MVP (2026-11-30), 1.0
+epics: Format, Planning
 ---
 
 # Taski development
@@ -20,6 +21,7 @@ Taski's own roadmap, kept as Taski files. This project has its own task statuses
 - [Ship the MVP](./tasks/ship-mvp.md)
 - [Statuses, labels and files per project](./tasks/project-workflows.md)
 - [Milestones](./tasks/milestones.md)
+- [Epics and sub-projects](./tasks/epics-and-sub-projects.md)
 - [Task relations](./tasks/task-relations.md)
 
 ## Files

@@ -7,7 +7,8 @@
 const { h, select, toggleFold } = Taski.dom;
 const { parseFrontmatter, renderMarkdown, withoutSection } = Taski.markdown;
 const { basename, dirname, join, resolveRelative } = Taski.path;
-const { DEFAULT_WORKFLOW, LINEAR_PRIORITIES, RELATION_FIELDS, formatMilestones, isBlocked, milestonesFrom, priorityRank, splitList, statusKind, today } = Taski.tasks;
+const { DEFAULT_WORKFLOW, LINEAR_PRIORITIES, RELATION_FIELDS, epicsFrom, formatMilestones, isBlocked, milestonesFrom, priorityRank, splitList, statusKind, today } = Taski.tasks;
+const { epicsOf, groupTasks, milestonesOf } = Taski.projects;
 const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski.files;
 
 /**
@@ -19,6 +20,8 @@ const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski
  * @property {string[]} [statuses]  Show tasks with any of these statuses; all when empty.
  * @property {string[]} [priorities]  Show tasks with any of these priorities ('' is no priority); all when empty.
  * @property {string} milestone  Show only this milestone's tasks: '' for all, NO_MILESTONE for tasks without one.
+ * @property {string} [epic]  Show only this epic's tasks: '' or unset for all, NO_MILESTONE for tasks without one.
+ * @property {string} [scope]  'own' lists only the project's own tasks; anything else also lists its sub-projects' tasks. From the address (`scope=own`).
  * @property {string} [blocked] One of BLOCKED_FILTERS; '' for all tasks; kept in this browser. Blocked means any blocker is not closed; blockers are tasks holding up a task that is not closed.
  * @property {string} layout   'list' | 'board' | 'graph'
  * @property {string} [tab]    'tasks' | 'files' | 'about' | 'settings'; set from the URL.
@@ -30,7 +33,7 @@ const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski
  * @property {import('../projects.js').Workspace} workspace
  * @property {(task: import('../tasks.js').Task, text: string) => Promise<void>} saveTaskText
  * @property {(project: import('../projects.js').Project, title: string, singleFile: boolean, extra?: Partial<import('../tasks.js').Task> & {description?: string}) => Promise<void>} createTask
- * @property {(title: string) => Promise<void>} createProject
+ * @property {(title: string, parent?: string) => Promise<void>} createProject
  * @property {(project: import('../projects.js').Project, fields: Record<string, string>) => Promise<void>} setProjectFields
  * @property {(path: string, text: string, rev: string) => Promise<void>} saveFile
  * @property {(task: import('../tasks.js').Task, key: string, value: string) => Promise<void>} setField
@@ -40,6 +43,7 @@ const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski
  * @property {(owner: import('../files.js').Owner, title: string) => Promise<void>} createNote
  * @property {(project: import('../projects.js').Project, label: string) => void} showLabel
  * @property {(project: import('../projects.js').Project, milestone: string) => void} showMilestone
+ * @property {(project: import('../projects.js').Project, epic: string) => void} showEpic
  * @property {(project: import('../projects.js').Project, from: string, to: string) => Promise<void>} moveStatus
  * @property {(project: import('../projects.js').Project, from: string, to: string) => Promise<void>} movePriority  Give every task with priority `from` the priority `to` ('' for none).
  */
@@ -167,10 +171,44 @@ const NO_MILESTONE = ' ';
 /** @param {string} path */
 const encodePath = (path) => path.split('/').map(encodeURIComponent).join('/');
 /** @param {string} path */
-const taskHref = (path) => `#/t/${encodePath(path)}`;
+/**
+ * Addresses show where a project sits: a sub-project's page is `#/p/<parent>/<project>` and its tasks
+ * `#/t/<parent>/<project>/tasks/…`, while the files stay in the project's own folder. The app tells
+ * us which folder has which parents; until then, and for files outside any project, the folder path is used.
+ * @type {{path: string, prefix: string}[]}
+ */
+let urlProjects = [];
+/** @type {{path: string, prefix: string}[]} */
+let urlByPrefix = [];
+/** @param {{path: string, prefix: string}[]} list  Each project folder with its address form (parents first). */
+function setUrlProjects(list) {
+  urlProjects = [...list].sort((a, b) => b.path.length - a.path.length);
+  urlByPrefix = [...list].sort((a, b) => b.prefix.length - a.prefix.length);
+}
+/** The address form of a project folder: its parents' folders, then its own. @param {string} path */
+const urlPrefix = (path) => urlProjects.find((p) => p.path === path)?.prefix ?? path;
+/**
+ * The project an address path starts with, and what follows it. @param {string} urlPath
+ * @returns {{path: string, rest: string} | null}
+ */
+function projectFromUrl(urlPath) {
+  for (const p of urlByPrefix) {
+    if (urlPath === p.prefix) return { path: p.path, rest: '' };
+    if (urlPath.startsWith(`${p.prefix}/`)) return { path: p.path, rest: urlPath.slice(p.prefix.length + 1) };
+  }
+  return null;
+}
+/** @param {string} path */
+const taskHref = (path) => {
+  const p = urlProjects.find((x) => path.startsWith(`${x.path}/`));
+  return p ? `#/t/${encodePath(p.prefix)}/${encodePath(path.slice(p.path.length + 1))}` : `#/t/${encodePath(path)}`;
+};
 /** @param {string} path */
 /** @param {string} path @param {string} [tab]  'files' or 'settings'; the task list when left out. */
-const projectHref = (path, tab) => `#/p/${encodePath(path)}${tab && tab !== 'tasks' ? `?tab=${tab}` : ''}`;
+const projectHref = (path, tab, scope) => {
+  const query = [tab && tab !== 'tasks' ? `tab=${tab}` : '', scope === 'own' ? 'scope=own' : ''].filter(Boolean).join('&');
+  return `#/p/${encodePath(urlPrefix(path))}${query ? `?${query}` : ''}`;
+};
 /** @param {string} path */
 const fileHref = (path) => `#/f/${encodePath(path)}`;
 
@@ -287,17 +325,31 @@ function dateBadge(date, open, title = 'Due date') {
 }
 
 /**
- * How many of a milestone's tasks are closed, in the shape `progress()` takes.
+ * How many of a milestone's tasks are closed, in the shape `progress()` takes. Counts the project's
+ * own tasks and those of its sub-projects that use the milestone, each by its own project's statuses.
  * @param {import('../projects.js').Project} project
  * @param {string} name
  */
 function milestoneProgress(project, name) {
-  const tasks = project.tasks.filter((t) => t.milestone === name);
-  return { done: tasks.filter((t) => !isOpen(t, project)).length, total: tasks.length };
+  const items = groupTasks(project, 'milestone', name);
+  return { done: items.filter((x) => !isOpen(x.task, x.project)).length, total: items.length };
 }
 
 /** A milestone with no tasks, or with open ones, is not reached yet. @param {{done: number, total: number}} p */
 const unfinished = (p) => !p.total || p.done < p.total;
+
+/**
+ * Epic of a task; clicking it filters the project by it.
+ * @param {ViewContext} ctx
+ * @param {import('../tasks.js').Task} t
+ * @param {import('../projects.js').Project} [project]
+ */
+function epicChip(ctx, t, project) {
+  if (!t.epic) return null;
+  return project
+    ? h('button.epic', { type: 'button', title: `Show tasks of epic ${t.epic}`, onclick: () => ctx.showEpic(project, t.epic) }, t.epic)
+    : h('span.epic', { title: 'Epic' }, t.epic);
+}
 
 /**
  * Milestone of a task; clicking it filters the project by it.
@@ -363,6 +415,7 @@ function taskRow(ctx, t, project, showProject = false, stamp = '') {
     priorityChip(t, project),
     showProject && project ? h('a.proj', { href: projectHref(project.path) }, project.title) : null,
     milestoneChip(ctx, t, project),
+    epicChip(ctx, t, project),
     relationChips(t, project),
     taskLabels(ctx, t, project),
     t.files.length ? h('span.attach', { title: `${t.files.length} attached file${t.files.length > 1 ? 's' : ''}` }, `📎 ${t.files.length}`) : null,
@@ -470,6 +523,9 @@ function overviewView(ctx) {
                   progress(nextProgress), dateBadge(next.due, true, 'Milestone date'))
               : null,
             overdue ? h('span.due.overdue', null, `${overdue} overdue`) : null,
+            p.parent && ws.projects.some((x) => x.path === p.parent)
+              ? h('span.tag', { title: 'Sub-project of' }, `↳ ${/** @type {any} */ (ws.projects.find((x) => x.path === p.parent)).title}`)
+              : null,
             p.status !== 'active' ? h('span.tag', null, p.status) : null);
   }
 }
@@ -490,7 +546,19 @@ function projectSettings(ctx, project, open) {
   const closed = input(fm.get('closed-statuses') || '', [...wf.closed].join(', '));
   const labels = input(fm.get('labels') || '', 'bug, idea, research');
   const milestones = input(fm.get('milestones') || '', 'MVP (2026-12-01), Beta, 1.0');
+  const epics = input(fm.get('epics') || '', 'Auth, Billing, Onboarding');
   const priorities = input(fm.get('priorities') || '', wf.priorities.join(', '));
+  // A project cannot sit under itself or under one of its own sub-projects.
+  const tree = Taski.projects.projectTree(ctx.workspace.projects);
+  const below = new Set();
+  /** @type {(p: import('../projects.js').Project) => void} */
+  const collect = (p) => { for (const k of tree.children(p)) if (!below.has(k.path)) { below.add(k.path); collect(k); } };
+  collect(project);
+  const parentChoices = ctx.workspace.projects.filter((p) => p !== project && !below.has(p.path));
+  const parent = /** @type {HTMLSelectElement} */ (h('select', { disabled: !ctx.storage.canWrite },
+    h('option', { value: '', selected: !project.parent }, '— none (top-level project)'),
+    parentChoices.map((p) => h('option', { value: p.path, selected: p.path === project.parent }, p.title)),
+    project.parent && !parentChoices.some((p) => p.path === project.parent) ? h('option', { value: project.parent, selected: true }, `${project.parent} (not found)`) : null));
   const presetBtn = h('button.small', { type: 'button', disabled: !ctx.storage.canWrite, title: LINEAR_PRIORITIES.join(', '),
     onclick: () => { priorities.value = LINEAR_PRIORITIES.join(', '); } }, 'Use urgent, high, medium, low');
   const form = /** @type {HTMLFormElement} */ (h('form.settings', {
@@ -515,6 +583,8 @@ function projectSettings(ctx, project, open) {
           labels: splitList(labels.value).join(', '),
           priorities: nextPriorities.join(', '),
           milestones: formatMilestones(milestonesFrom(new Map([['milestones', milestones.value]]))),
+          epics: epicsFrom(new Map([['epics', epics.value]])).map((e) => e.name).join(', '),
+          parent: parent.value,
         });
       } finally {
         form.classList.remove('busy');
@@ -530,7 +600,11 @@ function projectSettings(ctx, project, open) {
   h('label.wide', null, 'Priorities, in order', priorities,
     h('span.hint', null, `Comma-separated, highest first; the position is the rank (1, 2, …). Tasks can also have no priority. Empty uses ${DEFAULT_WORKFLOW.priorities.join(', ')}.`), presetBtn),
   h('label.wide', null, 'Milestones, in order', milestones,
-    h('span.hint', null, 'Comma-separated. Add a date in brackets: MVP (2026-12-01). Tasks pick one in their Milestone field.')),
+    h('span.hint', null, 'When: delivery checkpoints, comma-separated. Add a date in brackets: MVP (2026-12-01). Tasks pick one in their Milestone field; tasks of sub-projects can pick it too, and count toward its progress.')),
+  h('label.wide', null, 'Epics', epics,
+    h('span.hint', null, 'What: themes or large features, comma-separated, no dates. Tasks pick one in their Epic field (sub-projects too); an epic can span several milestones.')),
+  h('label.wide', null, 'Parent project', parent,
+    h('span.hint', null, 'Where: make this a sub-project of another project. It keeps its own statuses, milestones and epics, and shows under the parent in the sidebar.')),
   ctx.storage.canWrite ? h('div.actions', null, h('button.primary', { type: 'submit' }, 'Save settings'),
     h('span.muted.small', null, 'Saved in ', h('a', { href: fileHref(project.readmePath) }, project.readmePath))) : null));
 
@@ -562,7 +636,7 @@ function projectSettings(ctx, project, open) {
             } }, 'Move'));
         }))
     : null;
-  return h('details.panel.settings-panel', { open: open || strays.length || prioStrays.length ? true : null }, h('summary', null, 'Settings'), form, moves, prioMoves);
+  return h('details.panel.settings-panel', { open: open || strays.length || prioStrays.length ? true : null }, h('summary', null, 'Settings'), form, moves, prioMoves, subProjectsSettings(ctx, project));
 }
 
 /** Side-panel icon for the details toggle. */
@@ -705,6 +779,7 @@ function board(ctx, project, tasks) {
     h('div.chips', null,
       priorityChip(t, project),
       milestoneChip(ctx, t, project),
+      epicChip(ctx, t, project),
       relationChips(t, project),
       taskLabels(ctx, t, project),
       t.files.length ? h('span.attach', null, `📎 ${t.files.length}`) : null,
@@ -739,11 +814,28 @@ function projectView(ctx, project, ui) {
     }
     if (!(ui.blocked in BLOCKED_FILTERS)) ui.blocked = '';
   }
+  // The project's tasks, and with scope "all" those of its sub-projects (every level), each with its own project.
+  /** @type {{task: import('../tasks.js').Task, project: import('../projects.js').Project}[]} */
+  const items = project.tasks.map((task) => ({ task, project }));
+  const tree = Taski.projects.projectTree(ctx.workspace.projects);
+  const subProjectCount = (/** @type {import('../projects.js').Project} */ p) => tree.children(p).reduce((n, k) => n + 1 + subProjectCount(k), 0);
+  const hasSubProjects = tree.children(project).length > 0;
+  const withSubs = hasSubProjects && ui.scope !== 'own';
+  if (withSubs) {
+    /** @type {(p: import('../projects.js').Project) => void} */
+    const add = (p) => { for (const k of tree.children(p)) { for (const task of k.tasks) items.push({ task, project: k }); add(k); } };
+    add(project);
+  }
+  const allTasks = items.map((x) => x.task);
+  const ownerOf = (/** @type {import('../tasks.js').Task} */ t) => items.find((x) => x.task === t)?.project || project;
+  /** Paths of the tasks that count toward the picked milestone or epic (sub-projects' only when their name resolves here). @type {Set<string> | null} */
+  let milestoneSet = null;
+  /** @type {Set<string> | null} */
+  let epicSet = null;
   const body = h('div.tasks');
   const counts = h('span.muted');
   const labelBar = h('div.label-bar');
   const statusBar = h('div.status-bar');
-  const milestoneBar = h('div.milestone-bar');
   const blockedBar = h('div.status-bar');
   const priorityBar = h('div.status-bar');
   const holdsUp = (/** @type {import('../tasks.js').Task} */ t) => t.relations.blocks.some((r) => !r.closed);
@@ -760,41 +852,46 @@ function projectView(ctx, project, ui) {
     }
   };
   const activeBar = h('div.active-filters');
-  const searchInput = /** @type {HTMLInputElement} */ (h('input.search', { type: 'search', placeholder: 'Title, label or milestone', value: ui.query, 'aria-label': 'Filter tasks',
+  const searchInput = /** @type {HTMLInputElement} */ (h('input.search', { type: 'search', placeholder: 'Title, label, milestone or epic', value: ui.query, 'aria-label': 'Filter tasks',
     oninput: (/** @type {Event} */ e) => { ui.query = /** @type {HTMLInputElement} */ (e.target).value; render(); } }));
   const chip = (/** @type {string} */ kind, /** @type {string} */ text, /** @type {() => void} */ clear) =>
     h('span.filter-chip', null, h('span.kind', null, kind), text,
       h('button', { type: 'button', 'aria-label': `Clear ${kind} filter`, title: 'Clear', onclick: () => { clear(); render(); } }, '×'));
-  if (ui.milestone && ui.milestone !== NO_MILESTONE && !project.milestones.some((m) => m.name === ui.milestone)) ui.milestone = '';
+  if (ui.milestone && ui.milestone !== NO_MILESTONE && !milestonesOf(project).some((m) => m.name === ui.milestone)) ui.milestone = '';
+  if (ui.epic && ui.epic !== NO_MILESTONE && !epicsOf(project).some((e) => e.name === ui.epic)) ui.epic = '';
 
-  const matches = (/** @type {import('../tasks.js').Task} */ t, /** @type {boolean} */ skipBlocked = false) => {
+  // `skip` leaves one filter group out ('statuses', 'priorities' or 'blocked'), so a chip of that group
+  // can count the tasks it would show when selected, with every other filter applied.
+  const matches = (/** @type {import('../tasks.js').Task} */ t, /** @type {string} */ skip = '') => {
     const q = ui.query.toLowerCase();
-    return (!q || t.title.toLowerCase().includes(q) || t.milestone.toLowerCase().includes(q) || t.tags.some((tag) => tag.toLowerCase().includes(q))) &&
+    return (!q || t.title.toLowerCase().includes(q) || t.milestone.toLowerCase().includes(q) || t.epic.toLowerCase().includes(q) || t.tags.some((tag) => tag.toLowerCase().includes(q))) &&
       (!ui.labels.length || ui.labels.some((l) => t.tags.includes(l))) &&
-      (!ui.statuses?.length || ui.statuses.includes(t.status)) &&
-      (!ui.priorities?.length || ui.priorities.includes(t.priority)) &&
-      (!ui.milestone || t.milestone === (ui.milestone === NO_MILESTONE ? '' : ui.milestone)) &&
-      (skipBlocked || !ui.blocked || blockedMatch(ui.blocked, t));
+      (skip === 'statuses' || !ui.statuses?.length || ui.statuses.includes(t.status)) &&
+      (skip === 'priorities' || !ui.priorities?.length || ui.priorities.includes(t.priority)) &&
+      (!ui.milestone || (ui.milestone === NO_MILESTONE ? !t.milestone : milestoneSet ? milestoneSet.has(t.path) : t.milestone === ui.milestone)) &&
+      (!ui.epic || (ui.epic === NO_MILESTONE ? !t.epic : epicSet ? epicSet.has(t.path) : t.epic === ui.epic)) &&
+      (skip === 'blocked' || !ui.blocked || blockedMatch(ui.blocked, t));
   };
   // Same Open/Closed tab and layout rule as the list below.
-  const inView = (/** @type {import('../tasks.js').Task} */ t) => ui.layout === 'board' || (ui.layout === 'graph' ? isOpen(t, project) : ui.filter === 'all' || (ui.filter === 'open') === isOpen(t, project));
-  // Through the app, so the sidebar highlights the milestone too.
-  const pickMilestone = (/** @type {string} */ name) => ctx.showMilestone(project, ui.milestone === name ? '' : name);
+  const inView = (/** @type {import('../tasks.js').Task} */ t) => ui.layout === 'board' || (ui.layout === 'graph' ? isOpen(t, ownerOf(t)) : ui.filter === 'all' || (ui.filter === 'open') === isOpen(t, ownerOf(t)));
   const render = () => {
-    const filtered = sortTasks(project.tasks.filter((t) => matches(t)), ui.sort || 'default', (t) => priorityRank(project.workflow, t.priority));
+    // Without sub-projects every task is the project's own, so a name match is enough.
+    milestoneSet = withSubs && ui.milestone && ui.milestone !== NO_MILESTONE ? new Set(groupTasks(project, 'milestone', ui.milestone).map((x) => x.task.path)) : null;
+    epicSet = withSubs && ui.epic && ui.epic !== NO_MILESTONE ? new Set(groupTasks(project, 'epic', ui.epic).map((x) => x.task.path)) : null;
+    const filtered = sortTasks(allTasks.filter((t) => matches(t)), ui.sort || 'default', (t) => priorityRank(project.workflow, t.priority));
     const shown = ui.layout === 'board' ? filtered
-      : ui.layout === 'graph' ? filtered.filter((t) => isOpen(t, project))
-      : filtered.filter((t) => ui.filter === 'all' || (ui.filter === 'open') === isOpen(t, project));
+      : ui.layout === 'graph' ? filtered.filter((t) => isOpen(t, ownerOf(t)))
+      : filtered.filter((t) => ui.filter === 'all' || (ui.filter === 'open') === isOpen(t, ownerOf(t)));
     if (ui.layout === 'graph') {
       body.replaceChildren(graph(ctx, project, shown));
     } else if (ui.layout === 'board') {
       body.replaceChildren(board(ctx, project, shown));
     } else {
-      const list = h('ul.task-list', null, shown.map((t) => taskRow(ctx, t, project, false, stampFor(t, ui.sort || 'default'))));
-      if (!shown.length) list.append(h('li.muted', null, project.tasks.length ? 'No tasks match.' : 'No tasks yet.'));
+      const list = h('ul.task-list', null, shown.map((t) => taskRow(ctx, t, ownerOf(t), ownerOf(t) !== project, stampFor(t, ui.sort || 'default'))));
+      if (!shown.length) list.append(h('li.muted', null, allTasks.length ? 'No tasks match.' : 'No tasks yet.'));
       body.replaceChildren(list);
     }
-    counts.textContent = `${shown.length} of ${project.tasks.length}`;
+    counts.textContent = `${shown.length} of ${allTasks.length}${hasSubProjects ? (withSubs ? ` · with ${subProjectCount(project)} sub-project${subProjectCount(project) > 1 ? 's' : ''}` : ' · this project only') : ''}`;
     if (searchInput.value !== ui.query) searchInput.value = ui.query;
     activeBar.replaceChildren(
       ...(ui.query ? [chip('Search', ui.query, () => { ui.query = ''; })] : []),
@@ -802,6 +899,7 @@ function projectView(ctx, project, ui) {
       ...(ui.statuses || []).map((st) => chip('Status', st, () => { ui.statuses = (ui.statuses || []).filter((x) => x !== st); })),
       ...(ui.priorities || []).map((pr) => chip('Priority', pr || 'none', () => { ui.priorities = (ui.priorities || []).filter((x) => x !== pr); })),
       ...(ui.milestone ? [chip('Milestone', ui.milestone === NO_MILESTONE ? 'none' : ui.milestone, () => { ui.milestone = ''; })] : []),
+      ...(ui.epic ? [chip('Epic', ui.epic === NO_MILESTONE ? 'none' : ui.epic, () => { ui.epic = ''; })] : []),
       ...(ui.blocked ? [chip('Show', BLOCKED_FILTERS[/** @type {keyof typeof BLOCKED_FILTERS} */ (ui.blocked)], () => { setBlocked(''); })] : []),
       ...ui.labels.map((l) => chip('Label', l, () => { ui.labels = ui.labels.filter((x) => x !== l); })));
     for (const b of tabs) b.hidden = ui.layout !== 'list';
@@ -810,25 +908,25 @@ function projectView(ctx, project, ui) {
       return h(`button.status-opt${on ? '.on' : ''}`, {
         type: 'button', 'aria-pressed': on ? 'true' : 'false', title: `Show ${label} tasks`,
         onclick: () => { setBlocked(on ? '' : key); render(); },
-      }, label, h('span.count', null, project.tasks.filter((t) => inView(t) && matches(t, true) && blockedMatch(key, t)).length));
+      }, label, h('span.count', null, allTasks.filter((t) => inView(t) && matches(t, 'blocked') && blockedMatch(key, t)).length));
     }));
-    const allStatuses = [...project.workflow.statuses, ...new Set(project.tasks.map((t) => t.status).filter((x) => !project.workflow.statuses.includes(x)))];
+    const allStatuses = [...project.workflow.statuses, ...new Set(allTasks.map((t) => t.status).filter((x) => !project.workflow.statuses.includes(x)))];
     statusBar.replaceChildren(...allStatuses.map((st) => {
       const on = !!ui.statuses?.includes(st);
-      const n = project.tasks.filter((t) => t.status === st).length;
+      const n = allTasks.filter((t) => inView(t) && matches(t, 'statuses') && t.status === st).length;
       return h(`button.status-opt${on ? '.on' : ''}`, {
         type: 'button', 'aria-pressed': on ? 'true' : 'false', title: `Show tasks with status ${st}`,
         onclick: () => { ui.statuses = on ? (ui.statuses || []).filter((x) => x !== st) : [...(ui.statuses || []), st]; render(); },
       }, st, h('span.count', null, n));
     }));
-    const prioritySteps = ['', ...project.workflow.priorities, ...new Set(project.tasks.map((t) => t.priority).filter((x) => x && !project.workflow.priorities.includes(x)))];
+    const prioritySteps = ['', ...project.workflow.priorities, ...new Set(allTasks.map((t) => t.priority).filter((x) => x && !project.workflow.priorities.includes(x)))];
     priorityBar.replaceChildren(...prioritySteps.map((pr) => {
       const on = !!ui.priorities?.includes(pr);
-      const n = project.tasks.filter((t) => t.priority === pr).length;
+      const n = allTasks.filter((t) => inView(t) && matches(t, 'priorities') && t.priority === pr).length;
       return h(`button.status-opt${on ? '.on' : ''}`, {
-        type: 'button', 'aria-pressed': on ? 'true' : 'false', title: pr ? `Show tasks with priority ${pr}` : 'Show tasks without a priority',
+        type: 'button', 'aria-pressed': on ? 'true' : 'false', title: !pr ? 'Show tasks without a priority' : project.workflow.priorities.includes(pr) ? `Show tasks with priority ${pr}` : `Show tasks with priority ${pr}, which the project's list does not have (move them under Settings)`,
         onclick: () => { ui.priorities = on ? (ui.priorities || []).filter((x) => x !== pr) : [...(ui.priorities || []), pr]; render(); },
-      }, h('span.prio-icon', { html: priorityIcon(project.workflow, pr) }), pr || 'No priority', h('span.count', null, n));
+      }, h('span.prio-icon', { html: priorityIcon(project.workflow, pr) }), pr || 'No priority', !pr || project.workflow.priorities.includes(pr) ? null : h('span.hint', null, ' ?'), h('span.count', null, n));
     }));
     labelBar.replaceChildren(...(project.labels.length
       ? [...project.labels.map((l) => labelChip(l, {
@@ -839,23 +937,6 @@ function projectView(ctx, project, ui) {
             },
           })),
           ui.labels.length ? h('button.link', { type: 'button', onclick: () => { ui.labels = []; render(); } }, 'clear') : '']
-      : []));
-    const unplanned = project.tasks.filter((t) => !t.milestone && isOpen(t, project)).length;
-    milestoneBar.replaceChildren(...(project.milestones.length
-      ? [...project.milestones.map((m) => {
-          const p = milestoneProgress(project, m.name);
-          const on = ui.milestone === m.name;
-          return h(`button.milestone-card${on ? '.on' : ''}${unfinished(p) ? '' : '.reached'}`, {
-            type: 'button', 'aria-pressed': on ? 'true' : 'false', onclick: () => pickMilestone(m.name),
-            title: m.listed ? `Show tasks of ${m.name}` : `${m.name} is used by tasks but not listed in Settings`,
-          },
-          h('span.name', null, m.name, m.listed ? null : h('span.hint', null, ' ?')),
-          h('span.chips', null, p.total ? progress(p) : h('span.muted.small', null, 'no tasks'), dateBadge(m.due, unfinished(p), 'Milestone date')));
-        }),
-        h(`button.milestone-card.none${ui.milestone === NO_MILESTONE ? '.on' : ''}`, {
-          type: 'button', 'aria-pressed': ui.milestone === NO_MILESTONE ? 'true' : 'false', onclick: () => pickMilestone(NO_MILESTONE),
-          title: 'Show tasks without a milestone',
-        }, h('span.name', null, 'No milestone'), h('span.muted.small', null, `${unplanned} open`))]
       : []));
   };
   const toggle = (/** @type {HTMLElement[]} */ group, /** @type {EventTarget | null} */ on) => {
@@ -895,7 +976,8 @@ function projectView(ctx, project, ui) {
   const prioSel = /** @type {HTMLSelectElement} */ (prioField.querySelector('select'));
   const dueIn = /** @type {HTMLInputElement} */ (h('input', { type: 'date' }));
   const estIn = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: '30m, 3h, 1d' }));
-  const msSel = /** @type {HTMLSelectElement} */ (select('', ['', ...project.milestones.map((m) => m.name)]));
+  const msSel = /** @type {HTMLSelectElement} */ (select('', ['', ...milestonesOf(project).map((m) => m.name)]));
+  const epicSel = /** @type {HTMLSelectElement} */ (select('', ['', ...epicsOf(project).map((e) => e.name)]));
   const tagsIn = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: project.labels.join(', ') || 'bug, idea' }));
   const descIn = /** @type {HTMLTextAreaElement} */ (h('textarea', { rows: 4, placeholder: 'Description (Markdown)' }));
   const newTask = /** @type {HTMLDialogElement} */ (h('dialog.modal', {
@@ -909,7 +991,7 @@ function projectView(ctx, project, ui) {
       /** @type {HTMLElement} */ (e.currentTarget).classList.add('busy');
       await ctx.createTask(project, v, singleFile.checked, {
         status: statusSel.value, priority: prioSel.value, due: dueIn.value, estimate: estIn.value.trim(),
-        milestone: msSel.value, tags: splitList(tagsIn.value), description: descIn.value,
+        milestone: msSel.value, epic: epicSel.value, tags: splitList(tagsIn.value), description: descIn.value,
       });
       newTask.close();
     },
@@ -921,6 +1003,7 @@ function projectView(ctx, project, ui) {
   field('Due', dueIn),
   field('Estimate', estIn),
   field('Milestone', msSel),
+  field('Epic', epicSel),
   field('Labels', tagsIn),
   field('Description', descIn, true),
   h('label.inline', { title: 'Create tasks/<name>.md instead of a folder' }, singleFile, ' single file'),
@@ -938,11 +1021,12 @@ function projectView(ctx, project, ui) {
   return h('section.view.project', null,
     newTask,
     addFile,
-    h('nav.crumbs', null, h('a', { href: '#/' }, ctx.workspace.title), ' › '),
+    h('nav.crumbs', null, h('a', { href: '#/' }, ctx.workspace.title), ' › ',
+      ...parentChain(ctx, project).flatMap((p) => [h('a', { href: projectHref(p.path) }, p.title), ' › '])),
     h('h1', null, project.title, project.status !== 'active' ? h('span.tag', null, project.status) : null,
       h('div.tabs.project-tabs', { role: 'tablist', 'aria-label': 'Project' },
       [['tasks', 'Tasks'], ['files', 'Files'], ['about', 'About']].map(([id, label]) =>
-        h(`a.tab${tab === id ? '.on' : ''}`, { href: projectHref(project.path, id), role: 'tab', 'aria-selected': tab === id ? 'true' : 'false' }, label))),
+        h(`a.tab${tab === id ? '.on' : ''}`, { href: projectHref(project.path, id, ui.scope), role: 'tab', 'aria-selected': tab === id ? 'true' : 'false' }, label))),
       h('span.head-actions', null,
         ctx.storage.canWrite
           ? (tab === 'files'
@@ -950,8 +1034,8 @@ function projectView(ctx, project, ui) {
               : h('button.small.primary.add-task', { type: 'button', onclick: () => { titleInput.form?.reset(); newTask.showModal(); titleInput.focus(); } }, '+ Add task'))
           : null,
         h(`a.button.small.settings-btn${tab === 'settings' ? '.on' : ''}`, {
-          href: projectHref(project.path, tab === 'settings' ? 'tasks' : 'settings'),
-          title: 'Statuses, labels, milestones and visibility',
+          href: projectHref(project.path, tab === 'settings' ? 'tasks' : 'settings', ui.scope),
+          title: 'Statuses, labels, milestones, epics, parent project and visibility',
         }, 'Settings'),
         ctx.storage.canWrite
           ? h('button.small.archive', {
@@ -975,6 +1059,7 @@ function projectView(ctx, project, ui) {
       : tab === 'files' ? filesPanel(ctx, projectOwner(project), 'Project files', false)
       : tab === 'settings' ? projectSettings(ctx, project, true)
       : h('div.tasks-tab', null,
+      subProjectsPanel(ctx, project),
       h('div.tasks-layout', null,
         h('div.tasks-main', null,
           h('div.toolbar', null, h('div.tabs', { role: 'group', 'aria-label': 'Layout' }, layouts), counts,
@@ -993,10 +1078,81 @@ function projectView(ctx, project, ui) {
           priorityBar,
           h('h4', null, 'Task statuses'),
           statusBar,
-          h('h4', null, 'Milestones'),
-          milestoneBar,
           h('h4', null, 'Labels'),
           labelBar))));
+}
+
+/**
+ * The parents of a project, outermost first.
+ * @param {ViewContext} ctx
+ * @param {import('../projects.js').Project} project
+ */
+function parentChain(ctx, project) {
+  const tree = Taski.projects.projectTree(ctx.workspace.projects);
+  /** @type {import('../projects.js').Project[]} */
+  const chain = [];
+  for (let p = tree.parentOf(project); p; p = tree.parentOf(p)) chain.unshift(p);
+  return chain;
+}
+
+/**
+ * Sub-projects of a project as cards with their progress. Each is a project of
+ * its own, with its own statuses, milestones and epics. Adding, attaching and
+ * detaching them is in the project's Settings.
+ * @param {ViewContext} ctx
+ * @param {import('../projects.js').Project} project
+ */
+function subProjectsPanel(ctx, project) {
+  const kids = Taski.projects.projectTree(ctx.workspace.projects).children(project);
+  if (!kids.length) return null;
+  return h('div.subproject-panel', null,
+    h('h4', null, 'Sub-projects'),
+    h('div.milestone-bar', null, kids.map((k) => {
+      const done = k.tasks.filter((t) => !isOpen(t, k)).length;
+      return h('a.milestone-card.subproject-card', { href: projectHref(k.path), title: `Open ${k.title}` },
+        h('span.name', null, k.title, k.status !== 'active' ? h('span.tag', null, k.status) : null),
+        h('span.chips', null, k.tasks.length ? progress({ done, total: k.tasks.length }) : h('span.muted.small', null, 'no tasks'),
+          h('span.muted.small', null, `${k.tasks.length - done} open`)));
+    })));
+}
+
+/**
+ * Settings block for a project's sub-projects: the current ones with a Detach
+ * button, a picker to attach an existing project, and a form to create a new one.
+ * @param {ViewContext} ctx
+ * @param {import('../projects.js').Project} project
+ */
+function subProjectsSettings(ctx, project) {
+  const w = ctx.storage.canWrite;
+  const tree = Taski.projects.projectTree(ctx.workspace.projects);
+  const kids = tree.children(project);
+  // Not the project itself, nor one of its parents (that would make a cycle), nor one that is already a sub-project.
+  const above = new Set([project.path]);
+  for (let p = tree.parentOf(project); p; p = tree.parentOf(p)) above.add(p.path);
+  const candidates = ctx.workspace.projects.filter((p) => !above.has(p.path) && tree.parentOf(p) !== project);
+  const pick = /** @type {HTMLSelectElement} */ (h('select', { 'aria-label': 'Project to attach' },
+    candidates.map((p) => h('option', { value: p.path }, tree.parentOf(p) ? `${p.title} (now under ${tree.parentOf(p)?.title})` : p.title))));
+  return h('div.subproject-settings', null,
+    h('h3', null, 'Sub-projects'),
+    h('p.muted.small', null, 'Each sub-project is a project of its own, with its own statuses, milestones, epics and tasks, shown under this one in the sidebar. It is linked by `parent: ', project.path, '` in its README.'),
+    kids.length
+      ? h('ul.subproject-list', null, kids.map((k) => h('li', null,
+          h('a', { href: projectHref(k.path) }, k.title),
+          h('span.muted.small', null, ` · ${k.tasks.filter((t) => isOpen(t, k)).length} open of ${k.tasks.length}`),
+          w ? h('button.small', { type: 'button', title: `Make ${k.title} a top-level project again; its files stay`, onclick: (/** @type {Event} */ e) => {
+            /** @type {HTMLElement} */ (e.currentTarget).classList.add('busy');
+            ctx.setProjectFields(k, { parent: '' });
+          } }, 'Detach') : null)))
+      : h('p.muted.small', null, 'No sub-projects yet.'),
+    w && candidates.length
+      ? h('div.quick.attach', null, pick, h('button', { type: 'button', onclick: (/** @type {Event} */ e) => {
+          const target = ctx.workspace.projects.find((p) => p.path === pick.value);
+          if (!target) return;
+          /** @type {HTMLElement} */ (e.currentTarget).classList.add('busy');
+          ctx.setProjectFields(target, { parent: project.path });
+        } }, 'Attach existing project'))
+      : null,
+    w ? quickForm('New sub-project name', 'Add sub-project', (v) => ctx.createProject(v, project.path)) : null);
 }
 
 /**
@@ -1043,9 +1199,9 @@ function editor(text, onSave, onCancel) {
  * @param {Record<string, any>} attrs
  */
 function milestoneSelect(task, project, attrs) {
-  const names = (project?.milestones || []).map((m) => m.name);
+  const names = (project ? milestonesOf(project) : []).map((m) => m.name);
   if (task.milestone && !names.includes(task.milestone)) names.push(task.milestone);
-  const due = project?.milestones.find((m) => m.name === task.milestone)?.due;
+  const due = project ? milestonesOf(project).find((m) => m.name === task.milestone)?.due : '';
   return h('select', {
     ...attrs,
     disabled: attrs.disabled || (!names.length ? true : null),
@@ -1053,6 +1209,24 @@ function milestoneSelect(task, project, attrs) {
   },
   h('option', { value: '', selected: !task.milestone }, '—'),
   names.map((n) => h('option', { value: n, selected: n === task.milestone }, n)));
+}
+
+/**
+ * The project's epics, plus "none" and the task's own if the project does not list it.
+ * @param {import('../tasks.js').Task} task
+ * @param {import('../projects.js').Project | undefined} project
+ * @param {Record<string, any>} attrs
+ */
+function epicSelect(task, project, attrs) {
+  const names = (project ? epicsOf(project) : []).map((e) => e.name);
+  if (task.epic && !names.includes(task.epic)) names.push(task.epic);
+  return h('select', {
+    ...attrs,
+    disabled: attrs.disabled || (!names.length ? true : null),
+    title: names.length ? null : 'Add epics under the project’s Settings',
+  },
+  h('option', { value: '', selected: !task.epic }, '—'),
+  names.map((n) => h('option', { value: n, selected: n === task.epic }, n)));
 }
 
 /**
@@ -1440,7 +1614,7 @@ function taskView(ctx, task, project, ui) {
     input.addEventListener('change', () => ctx.setCheck(task, Number(input.dataset.check), input.checked));
   }
 
-  const known = new Set(['type', 'status', 'priority', 'due', 'created', 'tags', 'milestone', ...Object.values(RELATION_FIELDS)]);
+  const known = new Set(['type', 'status', 'priority', 'due', 'created', 'tags', 'milestone', 'epic', ...Object.values(RELATION_FIELDS)]);
   const extra = [...task.fields].filter(([k]) => !known.has(k));
 
   return h('section.view.task', null,
@@ -1462,6 +1636,7 @@ function taskView(ctx, task, project, ui) {
           h('label', null, 'Priority', prioritySelect(workflowOf(project), task.priority, { disabled: w, onchange: field('priority') })),
           h('label', null, 'Due', h('input', { type: 'date', value: task.due, disabled: w, onchange: field('due') })),
           h('label', null, 'Milestone', milestoneSelect(task, project, { disabled: w, onchange: field('milestone') })),
+          h('label', null, 'Epic', epicSelect(task, project, { disabled: w, onchange: field('epic') })),
           h('div.field.grow', null, h('span', null, 'Labels'), labelEditor(ctx, task, project)),
           progress(task.progress)),
         extra.length ? h('dl.extra', null, extra.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])) : null,
@@ -1529,5 +1704,5 @@ function fileView(ctx, path, file, ui) {
       task ? h('a', { href: taskHref(task.path) }, `← ${task.title}`) : project ? h('a', { href: projectHref(project.path) }, `← ${project.title}`) : null));
 }
 
-Taski.views = { encodePath, taskHref, projectHref, fileHref, isOpen, labelHue, overviewView, projectView, taskView, fileView, sortTasks, priorityIcon, priorityClass, prioritySelect };
+Taski.views = { NO_MILESTONE, milestoneProgress, setUrlProjects, urlPrefix, projectFromUrl, encodePath, taskHref, projectHref, fileHref, isOpen, labelHue, overviewView, projectView, taskView, fileView, sortTasks, priorityIcon, priorityClass, prioritySelect };
 })(window.Taski = window.Taski || {});

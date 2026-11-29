@@ -6,6 +6,7 @@ created: 2026-11-10
 tags: ui, format
 milestone: 1.0
 related: task-ids
+epic: Format
 ---
 
 # Task relations

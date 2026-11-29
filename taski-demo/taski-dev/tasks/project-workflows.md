@@ -5,6 +5,7 @@ priority: normal
 created: 2026-10-31
 tags: ui, format
 milestone: MVP
+epic: Format
 ---
 
 # Statuses, labels and files per project

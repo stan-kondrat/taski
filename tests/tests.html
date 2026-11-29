@@ -200,6 +200,31 @@
       eq(priorityClass(DEFAULT_WORKFLOW, 'high'), 'rank-1');
     });
 
+    test('priority and status counts follow the other active filters', () => {
+      const { workflowFrom } = Taski.tasks;
+      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
+      const mk = (title, status, priority) => ({ path: `p/tasks/${title}.md`, title, status, priority, tags: [], milestone: '', epic: '', due: '', files: [], progress: { done: 0, total: 0 },
+        relations: { blockedBy: [], blocks: [], related: [] }, fields: new Map(), created: '', estimate: '' });
+      const project = { path: 'p', title: 'P', workflow: wf, labels: [], milestones: [], epics: [], parent: '', status: 'active', warnings: [], writable: false,
+        tasks: [mk('a', 'todo', 'high'), mk('b', 'done', 'high'), mk('c', 'done', 'high'), mk('d', 'todo', 'low'), mk('e', 'todo', 'normal')] };
+      const ctx = new Proxy({}, { get: (_, key) => (key === 'workspace' ? { title: 'WS', projects: [project] } : () => {}) });
+      // Open tab: the done "high" tasks are not counted, and the count matches the list.
+      let ui = { layout: 'list', filter: 'open', sort: 'default', query: '', labels: [], statuses: [], priorities: ['high'], milestone: '', blocked: '' };
+      let el = Taski.views.projectView(ctx, project, ui);
+      const text = el.textContent;
+      ok(text.includes('1 of 5'), `header agrees with the list: ${text}`);
+      ok(!text.includes('No tasks match'));
+      const prio = [...el.querySelectorAll('.status-bar')].map((b) => b.textContent).find((t) => t.includes('No priority'));
+      ok(/high1/.test(prio) && /low1/.test(prio) && /normal ?\??1/.test(prio) && /urgent0/.test(prio), `priority counts: ${prio}`);
+      // A status filter narrows the priority counts, but not the status chips' own counts.
+      ui = { ...ui, statuses: ['done'], priorities: [], filter: 'all' };
+      el = Taski.views.projectView(ctx, project, ui);
+      const bars2 = [...el.querySelectorAll('.status-bar')].map((b) => b.textContent);
+      ok(/high2/.test(bars2.find((t) => t.includes('No priority'))), `high among done: ${bars2}`);
+      ok(/low0/.test(bars2.find((t) => t.includes('No priority'))));
+      ok(/todo3/.test(bars2.find((t) => t.includes('todo'))), `status chips ignore their own filter: ${bars2}`);
+    });
+
     test('createTask starts as normal when listed, else with no priority', async () => {
       const { workflowFrom, DEFAULT_WORKFLOW, createTask } = Taski.tasks;
       const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
@@ -294,6 +319,105 @@
       const a = p.tasks[0];
       await Taski.tasks.setTaskField(s, a, 'milestone', '');
       eq(s.files.get('p/tasks/a.md'), '---\n---\n# A\n');
+    });
+
+    test('epicsFrom and project epics: listed first, then the ones tasks use', async () => {
+      const { epicsFrom } = Taski.tasks;
+      eq(epicsFrom(new Map([['epics', 'Auth, Billing, Auth']])).map((e) => e.name), ['Auth', 'Billing']);
+      eq(epicsFrom(), []);
+      const s = memStorage({
+        'p/README.md': '---\ntype: project\nepics: Auth, Billing\n---\n# P\n',
+        'p/tasks/a.md': '---\nepic: Billing\n---\n# A\n',
+        'p/tasks/b.md': '---\nepic: Extra\n---\n# B\n',
+      });
+      const p = await Taski.projects.loadProject(s, 'p');
+      eq(p.epics, [{ name: 'Auth', listed: true }, { name: 'Billing', listed: true }, { name: 'Extra', listed: false }]);
+      eq(p.tasks.map((t) => `${t.title}:${t.epic}`), ['A:Billing', 'B:Extra']);
+    });
+
+    test('sub-projects: parent field, missing parents and cycles', async () => {
+      const mk = (path, parent) => ({ path, parent, title: path, status: 'active', tasks: [] });
+      const tree = Taski.projects.projectTree([mk('app', ''), mk('api', 'app'), mk('web', 'app'), mk('lost', 'gone'), mk('x', 'y'), mk('y', 'x'), mk('self', 'self')]);
+      // A missing parent, a project under itself and a cycle all leave the project at the top.
+      eq(tree.roots.map((p) => p.path).sort(), ['app', 'lost', 'self', 'x', 'y']);
+      const app = tree.roots.find((p) => p.path === 'app');
+      eq(tree.children(app).map((p) => p.path), ['api', 'web']);
+      eq(tree.parentOf(tree.children(app)[0]).path, 'app');
+      const s = memStorage({ 'sub/README.md': '---\ntype: project\nparent: app/\n---\n# Sub\n' });
+      eq((await Taski.projects.loadProject(s, 'sub')).parent, 'app');
+    });
+
+    test('sub-projects inherit milestones and epics, and roll their tasks up', async () => {
+      const s = memStorage({
+        'p/README.md': '---\ntype: project\nmilestones: M1, M2\nepics: E\n---\n# P\n',
+        'p/tasks/a.md': '---\nmilestone: M1\n---\n# A\n',
+        'c/README.md': '---\ntype: project\nparent: p\nmilestones: own\n---\n# C\n',
+        'c/tasks/x.md': '---\nmilestone: M1\nepic: E\n---\n# X\n',
+        'c/tasks/y.md': '---\nmilestone: M1\nstatus: done\n---\n# Y\n',
+        'c/tasks/z.md': '---\nmilestone: own\n---\n# Z\n',
+      });
+      const p = await Taski.projects.loadProject(s, 'p');
+      const c = await Taski.projects.loadProject(s, 'c');
+      Taski.projects.linkInheritance([p, c]);
+      eq(c.inherited.milestones.map((m) => `${m.name}<${m.from}`), ['M1<p', 'M2<p']);
+      eq(c.inherited.epics.map((e) => e.name), ['E']);
+      eq(c.milestones.map((m) => `${m.name}:${m.listed}`), ['own:true']);
+      eq(Taski.projects.milestonesOf(c).map((m) => m.name), ['own', 'M1', 'M2']);
+      eq(Taski.projects.groupTasks(p, 'milestone', 'M1').map((x) => x.task.title).sort(), ['A', 'X', 'Y']);
+      eq(Taski.projects.groupTasks(p, 'milestone', 'own').length, 0);
+      eq(Taski.projects.groupTasks(p, 'epic', 'E').map((x) => x.project.path), ['c']);
+    });
+
+    test('scope: a parent project lists its sub-projects\' tasks unless scope=own', async () => {
+      const { projectHref, projectView } = Taski.views;
+      eq(projectHref('p'), '#/p/p');
+      eq(projectHref('p', '', 'own'), '#/p/p?scope=own');
+      eq(projectHref('p', 'files', 'own'), '#/p/p?tab=files&scope=own');
+      const s = memStorage({
+        'p/README.md': '---\ntype: project\n---\n# P\n',
+        'p/tasks/a.md': '# A\n',
+        'c/README.md': '---\ntype: project\nparent: p\n---\n# C\n',
+        'c/tasks/x.md': '# X\n',
+        'c/tasks/y.md': '# Y\n',
+      });
+      const p = await Taski.projects.loadProject(s, 'p');
+      const c = await Taski.projects.loadProject(s, 'c');
+      Taski.projects.linkInheritance([p, c]);
+      const ctx = new Proxy({ storage: { canWrite: false }, workspace: { title: 'WS', projects: [p, c] } }, { get: (t, k) => (k in t ? t[k] : () => {}) });
+      const ui = (scope) => ({ layout: 'list', filter: 'all', sort: 'default', query: '', labels: [], statuses: [], priorities: [], milestone: '', epic: '', blocked: '', tab: 'tasks', scope });
+      const all = projectView(ctx, p, ui('all')).textContent;
+      ok(all.includes('3 of 3'), all);
+      ok(all.includes('with 1 sub-project'));
+      const own = projectView(ctx, p, ui('own')).textContent;
+      ok(own.includes('1 of 1'), own);
+      ok(own.includes('this project only'));
+      ok(!projectView(ctx, c, ui('all')).textContent.includes('sub-project'), 'no scope note without sub-projects');
+    });
+
+    test('addresses name a sub-project with its parents; plain folder addresses still resolve', () => {
+      const { setUrlProjects, urlPrefix, projectFromUrl, projectHref, taskHref } = Taski.views;
+      setUrlProjects([
+        { path: 'getpropertydone', prefix: 'getpropertydone' },
+        { path: 'product', prefix: 'getpropertydone/product' },
+        { path: 'eclogite', prefix: 'eclogite' },
+      ]);
+      try {
+        eq(urlPrefix('product'), 'getpropertydone/product');
+        eq(urlPrefix('unknown'), 'unknown');
+        eq(projectHref('product'), '#/p/getpropertydone/product');
+        eq(projectHref('product', 'files', 'own'), '#/p/getpropertydone/product?tab=files&scope=own');
+        eq(projectHref('eclogite'), '#/p/eclogite');
+        eq(taskHref('product/tasks/m1-roles.md'), '#/t/getpropertydone/product/tasks/m1-roles.md');
+        eq(taskHref('product/tasks/m1/README.md'), '#/t/getpropertydone/product/tasks/m1/README.md');
+        eq(taskHref('eclogite/tasks/a.md'), '#/t/eclogite/tasks/a.md');
+        eq(taskHref('notes/free.md'), '#/t/notes/free.md');
+        eq(projectFromUrl('getpropertydone/product/tasks/x.md'), { path: 'product', rest: 'tasks/x.md' });
+        eq(projectFromUrl('getpropertydone/product'), { path: 'product', rest: '' });
+        eq(projectFromUrl('getpropertydone'), { path: 'getpropertydone', rest: '' });
+        eq(projectFromUrl('product/tasks/x.md'), null);
+      } finally {
+        setUrlProjects([]);
+      }
     });
 
     test('relations: either task records one, both show it', async () => {

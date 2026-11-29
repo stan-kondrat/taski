@@ -7,7 +7,7 @@
 const { appendToSection, getTitle, parseFrontmatter, sectionLinks, setField, slugify } = Taski.markdown;
 const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
 const { ForbiddenError, NotFoundError } = Taski.storage;
-const { linkRelations, loadTask, milestonesFrom, splitList, taskComparator, workflowFrom } = Taski.tasks;
+const { linkRelations, loadTask, epicsFrom, milestonesFrom, splitList, taskComparator, workflowFrom } = Taski.tasks;
 
 /**
  * @typedef {Object} FileText
@@ -25,9 +25,22 @@ const { linkRelations, loadTask, milestonesFrom, splitList, taskComparator, work
  * @property {import('./tasks.js').Workflow} workflow  Task statuses, from `statuses` and friends.
  * @property {string[]} labels    Labels from the README's `labels` field, then the ones tasks use.
  * @property {import('./tasks.js').Milestone[]} milestones  From the README's `milestones` field, then the ones tasks use.
+ * @property {import('./tasks.js').Epic[]} epics  From the README's `epics` field, then the ones tasks use.
+ * @property {string} parent       Folder of the parent project (README `parent`), or empty for a top-level project.
+ * @property {{milestones: (import('./tasks.js').Milestone & {from: string})[], epics: (import('./tasks.js').Epic & {from: string})[]}} [inherited]
+ *   Milestones and epics of ancestor projects this project does not declare itself (`from` is the declaring project); set by `linkInheritance`.
+ * @property {{milestone: Map<string, SubTask[]>, epic: Map<string, SubTask[]>}} [sub]
+ *   Tasks of sub-projects, by milestone or epic name, whose name resolves to a list of this project or one of its sub-projects.
  * @property {import('./tasks.js').RelatedFile[]} files  The README's `## Files` links.
  * @property {import('./tasks.js').Task[]} tasks
  * @property {string[]} warnings
+ */
+
+/**
+ * A task of a sub-project, with the project it lives in (its statuses decide whether it is open).
+ * @typedef {Object} SubTask
+ * @property {import('./tasks.js').Task} task
+ * @property {Project} project
  */
 
 /**
@@ -157,6 +170,11 @@ async function loadProject(storage, path) {
     if (!milestones.some((m) => m.name === name)) milestones.push({ name, due: '', listed: false });
   }
 
+  const epics = epicsFrom(fm?.fields);
+  for (const name of [...new Set(tasks.map((t) => t.epic).filter(Boolean))].sort()) {
+    if (!epics.some((e) => e.name === name)) epics.push({ name, listed: false });
+  }
+
   const project = {
     path,
     readmePath,
@@ -166,6 +184,8 @@ async function loadProject(storage, path) {
     workflow,
     labels,
     milestones,
+    epics,
+    parent: (fm?.fields.get('parent') || '').trim().replace(/^\/+|\/+$/g, ''),
     files: readme ? sectionLinks(readme.text, 'Files').map((l) => ({ text: l.text, href: l.href, path: resolveRelative(readmePath, l.href) })) : [],
     tasks: tasks.sort(taskComparator(workflow)),
     warnings,
@@ -220,6 +240,7 @@ async function loadWorkspace(storage) {
     if (!p.readme && !p.tasks.length) warnings.push(`Linked project has no README.md or tasks: ${p.path}`);
   }
   linkRelations(projects);
+  linkInheritance(projects);
   projects.sort((a, b) => Number(a.status === 'archived') - Number(b.status === 'archived') || a.title.localeCompare(b.title));
   return {
     readme,
@@ -235,15 +256,16 @@ async function loadWorkspace(storage) {
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Workspace} workspace
  * @param {string} title
+ * @param {string} [parent]  Folder of the project this one is a sub-project of.
  */
-async function createProject(storage, workspace, title) {
+async function createProject(storage, workspace, title, parent = '') {
   const base = slugify(title);
   let slug = base;
   const taken = new Set(workspace.projects.map((p) => p.path));
   for (let n = 2; taken.has(slug) || (await tryRead(storage, join(slug, 'README.md'))); n++) slug = `${base}-${n}`;
   await storage.mkdir(join(slug, 'tasks'));
   const readmePath = join(slug, 'README.md');
-  const text = ['---', 'type: project', 'status: active', '---', '', `# ${title}`, '', '## Tasks', '', ''].join('\n');
+  const text = ['---', 'type: project', 'status: active', ...(parent ? [`parent: ${parent}`] : []), '---', '', `# ${title}`, '', '## Tasks', '', ''].join('\n');
   await storage.write(readmePath, text, { create: true });
 
   const link = `- [${title.replace(/[[\]]/g, '')}](${relativeLink('README.md', slug)}/)`;
@@ -271,5 +293,100 @@ async function setProjectFields(storage, project, fields) {
   await storage.write(project.readmePath, text, project.readme ? { rev: project.readme.rev } : { create: true });
 }
 
-Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields };
+/**
+ * Sub-projects: projects whose README names this one in `parent`. A parent that
+ * is missing, is the project itself or would make a cycle is ignored, so every
+ * project still shows up somewhere.
+ * @param {Project[]} projects
+ * @returns {{roots: Project[], children: (p: Project) => Project[], parentOf: (p: Project) => Project | null}}
+ */
+function projectTree(projects) {
+  const byPath = new Map(projects.map((p) => [p.path, p]));
+  /** @type {Map<Project, Project | null>} */
+  const parents = new Map();
+  for (const p of projects) {
+    let parent = p.parent && p.parent !== p.path ? byPath.get(p.parent) || null : null;
+    for (let up = parent, steps = 0; up; up = parents.get(up) ?? byPath.get(up.parent) ?? null, steps++) {
+      if (up === p || steps > projects.length) { parent = null; break; }
+    }
+    parents.set(p, parent);
+  }
+  return {
+    roots: projects.filter((p) => !parents.get(p)),
+    children: (p) => projects.filter((c) => parents.get(c) === p),
+    parentOf: (p) => parents.get(p) || null,
+  };
+}
+
+/**
+ * Milestones and epics reach down the project tree: a task in a sub-project may use a name its
+ * own project does not list when an ancestor does (nearest list wins). Fills `inherited` on every
+ * project, and `sub` on the ancestors: the sub-project tasks whose name resolves to them.
+ * @param {Project[]} projects
+ */
+function linkInheritance(projects) {
+  const tree = projectTree(projects);
+  const KEYS = /** @type {const} */ (['milestone', 'epic']);
+  /** @type {Map<Project, {milestone: Set<string>, epic: Set<string>}>} */
+  const declared = new Map();
+  for (const p of projects) {
+    declared.set(p, { milestone: new Set(p.milestones.filter((m) => m.listed).map((m) => m.name)), epic: new Set(p.epics.filter((e) => e.listed).map((e) => e.name)) });
+    p.inherited = { milestones: [], epics: [] };
+    p.sub = { milestone: new Map(), epic: new Map() };
+  }
+  for (const p of projects) {
+    const have = { milestone: new Set(declared.get(p)?.milestone), epic: new Set(declared.get(p)?.epic) };
+    for (let a = tree.parentOf(p); a; a = tree.parentOf(a)) {
+      for (const m of a.milestones) if (m.listed && !have.milestone.has(m.name)) { have.milestone.add(m.name); p.inherited.milestones.push({ ...m, from: a.path }); }
+      for (const e of a.epics) if (e.listed && !have.epic.has(e.name)) { have.epic.add(e.name); p.inherited.epics.push({ ...e, from: a.path }); }
+    }
+    // A name tasks use that an ancestor lists is not "used but not listed".
+    p.milestones = p.milestones.filter((m) => m.listed || !have.milestone.has(m.name));
+    p.epics = p.epics.filter((e) => e.listed || !have.epic.has(e.name));
+  }
+  for (const d of projects) {
+    for (const task of d.tasks) {
+      for (const key of KEYS) {
+        const name = task[key];
+        if (!name) continue;
+        /** @type {Project[]} */
+        const chain = [];
+        let owner = null;
+        for (let q = /** @type {Project | null} */ (d); q; q = tree.parentOf(q)) {
+          if (declared.get(q)?.[key].has(name)) { owner = q; break; }
+          chain.push(q);
+        }
+        if (!owner || owner === d) continue;
+        // The declaring project and every project between it and the task's own.
+        for (const q of [...chain.slice(1), owner]) {
+          const map = /** @type {NonNullable<Project['sub']>} */ (q.sub)[key];
+          if (!map.has(name)) map.set(name, []);
+          /** @type {SubTask[]} */ (map.get(name)).push({ task, project: d });
+        }
+      }
+    }
+  }
+}
+
+/** A project's own milestones, then the ones it inherits. @param {Project} p */
+const milestonesOf = (p) => [...p.milestones, ...(p.inherited?.milestones || [])];
+/** A project's own epics, then the ones it inherits. @param {Project} p */
+const epicsOf = (p) => [...p.epics, ...(p.inherited?.epics || [])];
+
+/**
+ * The tasks of a milestone or epic as the project sees them: its own, then the sub-projects'
+ * whose name resolves here. Each comes with the project it lives in.
+ * @param {Project} project
+ * @param {'milestone' | 'epic'} key
+ * @param {string} name
+ * @returns {SubTask[]}
+ */
+function groupTasks(project, key, name) {
+  return [
+    ...project.tasks.filter((t) => t[key] === name).map((task) => ({ task, project })),
+    ...(project.sub?.[key].get(name) || []),
+  ];
+}
+
+Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields, projectTree, linkInheritance, milestonesOf, epicsOf, groupTasks };
 })(window.Taski = window.Taski || {});

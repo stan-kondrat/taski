@@ -162,13 +162,41 @@ class Workspace:
         self.projects = None if projects is None else tuple(projects)
 
     def narrowed(self, project):
-        """The same workspace limited to one project (which must already be allowed)."""
+        """The same workspace limited to one project (which must already be allowed) and its sub-projects."""
         if self.projects is not None and project not in self.projects:
             raise ApiError(HTTPStatus.FORBIDDEN, "project not allowed: %s" % project)
         if not project or project.startswith(".") or "/" in project or "\\" in project \
                 or not os.path.isdir(os.path.join(self.root, project)):
             raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s" % project)
-        return Workspace(self.root, [project])
+        return Workspace(self.root, [project] + self.sub_projects(project))
+
+    def sub_projects(self, project):
+        """The allowed projects below `project` (their README says `parent: <folder>`), at any depth, nearest first."""
+        parents = {}
+        try:
+            names = sorted(os.listdir(self.root))
+        except OSError:
+            return []
+        for name in names:
+            if name.startswith(".") or (self.projects is not None and name not in self.projects):
+                continue
+            try:
+                full, _ = self.resolve(name + "/README.md")  # keeps to the root and the allowed projects, symlinks included
+                with open(full, "rb") as f:
+                    fields, _ = frontmatter(f.read(65536).decode("utf-8", "replace"))
+            except (ApiError, OSError):
+                continue
+            parent = (fields.get("parent") or "").strip().strip("/")
+            if parent:
+                parents[name] = parent
+        found, queue = [], [project]
+        while queue:
+            current = queue.pop(0)
+            for name in sorted(n for n, p in parents.items() if p == current):
+                if name != project and name not in found:
+                    found.append(name)
+                    queue.append(name)
+        return found
 
     def resolve(self, rel):
         """Map a workspace path to a real path inside the root, or raise."""
@@ -612,16 +640,18 @@ MCP_VERSIONS = ("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 # reject a version they do not support, and most still stop at 2025-06-18.
 MCP_FALLBACK_VERSION = "2025-06-18"
 MCP_INSTRUCTIONS = (
-    "Taski workspace of Markdown files: projects with tasks and milestones. Start with "
-    "list_projects, then get_project (statuses, labels, priorities, milestones with progress) and "
+    "Taski workspace of Markdown files: projects (a project may be a sub-project of another) with "
+    "tasks, milestones (when) and epics (what). Start with "
+    "list_projects, then get_project (statuses, labels, priorities, milestones and epics with progress, "
+    "sub-projects) and "
     "list_tasks. Use create_task and update_task for tasks: they check values against the "
-    "project's own statuses, priorities and milestones and change only the lines they must. Use "
+    "project's own statuses, priorities, milestones and epics (and its parent projects') and change only the lines they must. Use "
     "read_file and write_file for everything else, after reading AGENTS.md at the workspace "
     "root (and in the project) for the file format. read_file returns a revision; pass it to "
     "write_file or delete_file so a change made meanwhile is never overwritten. Omit "
     "revision in write_file to create a new file.")
 
-TASK_FIELDS = ("status", "priority", "due", "milestone", "tags")
+TASK_FIELDS = ("status", "priority", "due", "milestone", "epic", "tags")
 # Relations between tasks, like Linear's: tool argument -> frontmatter key. Either task may record one.
 RELATIONS = {"blocked_by": "blocked-by", "blocks": "blocks", "related": "related"}
 RELATION_INVERSE = {"blocked_by": "blocks", "blocks": "blocked_by", "related": "related"}
@@ -768,7 +798,7 @@ def split_list(value):
 
 
 def project_model(fields):
-    """Statuses, labels, milestones and priorities a project README declares (defaults when it declares none)."""
+    """Statuses, labels, milestones, epics, priorities and parent a project README declares (defaults when it declares none)."""
     statuses = split_list(fields.get("statuses")) or list(DEFAULT_STATUSES)
 
     def pick(key, fallback):
@@ -787,9 +817,11 @@ def project_model(fields):
         if name and name not in seen:
             seen.add(name)
             milestones.append({"name": name, "due": m.group(2) if m else ""})
+    epics = [{"name": name} for name in dict.fromkeys(split_list(fields.get("epics")))]
     priorities = list(dict.fromkeys(split_list(fields.get("priorities")))) or list(DEFAULT_PRIORITIES)
     return {"statuses": statuses, "active": active, "closed": closed, "initial": initial,
-            "labels": split_list(fields.get("labels")), "milestones": milestones, "priorities": priorities}
+            "labels": split_list(fields.get("labels")), "milestones": milestones, "epics": epics,
+            "priorities": priorities, "parent": (fields.get("parent") or "").strip().strip("/")}
 
 
 def status_kind(model, status):
@@ -832,7 +864,8 @@ _TASK_PROPS = {
     "status": {"type": "string", "description": "One of the project's statuses (see get_project)"},
     "priority": {"type": "string", "description": "One of the project's priorities, highest first (see get_project); empty clears it"},
     "due": {"type": "string", "description": "Date as YYYY-MM-DD"},
-    "milestone": {"type": "string", "description": "One of the project's milestones (see get_project)"},
+    "milestone": {"type": "string", "description": "One of the project's milestones (when the task is delivered), or of its parent projects' (see get_project)"},
+    "epic": {"type": "string", "description": "One of the project's epics (the theme or feature the task belongs to), or of its parent projects' (see get_project)"},
     "tags": {"type": "array", "items": {"type": "string"}, "description": "The task's labels"},
     "blocked_by": {"type": "array", "items": {"type": "string"},
                    "description": "Tasks that must finish before this one: each a task's file or folder name in this project, "
@@ -845,7 +878,7 @@ _TASK_PROPS = {
 _TASK_OUT = {
     "path": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string"},
     "kind": {"type": "string", "enum": ["open", "active", "closed"]}, "priority": {"type": "string"},
-    "due": {"type": "string"}, "milestone": {"type": "string"},
+    "due": {"type": "string"}, "milestone": {"type": "string"}, "epic": {"type": "string"},
     "tags": {"type": "array", "items": {"type": "string"}},
     "progress": {"type": "object"}, "revision": {"type": "string"}, "slug": {"type": "string"},
     "sha256": {"type": "string", "description": "SHA-256 of the task file's content"},
@@ -857,19 +890,24 @@ _TASK_OUT = {
 }
 MCP_TOOLS = [
     _tool("list_projects", "List projects",
-          "List the project folders you can use. Call this first.", {}, [], read_only=True, idempotent=True,
+          "List the project folders you can use, each with its `parent` project when it is a sub-project "
+          "(null for a top-level project). Call this first.", {}, [], read_only=True, idempotent=True,
           output={"projects": {"type": "array", "items": {"type": "object"}}}),
     _tool("get_project", "Get project overview",
           "A project's workflow and plan: its statuses (in board order, with which are active and "
           "closed), the status new tasks start in, labels, priorities (highest first; a task may also "
-          "have none) and milestones with due date and progress (tasks done of total). Read this "
-          "before creating or updating tasks.",
+          "have none), milestones with due date and progress (tasks done of total), epics with progress, "
+          "and its parent project and sub-projects. A milestone or epic of a parent project is listed with "
+          "`inherited_from` and may be used by this project's tasks; a project's own progress also counts "
+          "the sub-projects' tasks that use its names (`from_sub_projects`). Read this before creating or updating tasks.",
           {"project": _PROJECT}, ["project"], read_only=True, idempotent=True,
           output={"project": {"type": "string"}, "title": {"type": "string"}, "statuses": {"type": "array"},
                   "priorities": {"type": "array", "items": {"type": "string"}},
-                  "milestones": {"type": "array"}, "task_count": {"type": "integer"}}),
+                  "milestones": {"type": "array"}, "epics": {"type": "array"},
+                  "parent": {"type": ["string", "null"]}, "sub_projects": {"type": "array"},
+                  "task_count": {"type": "integer"}}),
     _tool("list_tasks", "List tasks",
-          "List a project's tasks with their status, priority, due date, milestone, tags and checklist "
+          "List a project's tasks with their status, priority, due date, milestone, epic, tags and checklist "
           "progress, without reading each file. Each task lists its blocked_by, blocks and related tasks "
           "(from both tasks' files) and `blocked`: true while a blocker is not finished. All filters are "
           "optional and combine with AND; open_only=true with blocked=false gives the tasks ready to start. "
@@ -877,7 +915,10 @@ MCP_TOOLS = [
           {"project": _PROJECT,
            "status": {"type": "string", "description": "Only tasks in this status"},
            "milestone": {"type": "string", "description": "Only tasks in this milestone; empty string for tasks in none"},
+           "epic": {"type": "string", "description": "Only tasks in this epic; empty string for tasks in none"},
            "tag": {"type": "string", "description": "Only tasks with this tag"},
+           "include_sub_projects": {"type": "boolean", "description": "Also list tasks of sub-projects of this project. With "
+                                    "milestone or epic, only those whose name is this project's own (they count in its progress)"},
            "open_only": {"type": "boolean", "description": "Leave out tasks in a closed status (done, cancelled)"},
            "blocked": {"type": "boolean", "description": "true: only tasks with an unfinished blocker; false: only tasks without one"}},
           ["project"], read_only=True, idempotent=True,
@@ -892,7 +933,7 @@ MCP_TOOLS = [
                **_TASK_PROPS), ["project", "title"],
           output=_TASK_OUT),
     _tool("update_task", "Update task fields",
-          "Change a task's status, priority, due date, milestone, tags or relations (blocked_by, "
+          "Change a task's status, priority, due date, milestone, epic, tags or relations (blocked_by, "
           "blocks, related). Changes only those frontmatter lines and keeps the rest of the file. "
           "Values are checked against the project (see get_project); relations must name existing "
           "tasks and may not make a task block itself, directly or through other tasks. Pass null "
@@ -1424,8 +1465,12 @@ class McpServer:
 
     # -- task helpers --
 
-    def load_project(self, project):
-        """(model, readme_text) of a project; the project must exist and be allowed."""
+    def load_project(self, project, inherit=True):
+        """(model, readme_text) of a project; the project must exist and be allowed.
+
+        With `inherit`, the model also lists the milestones and epics of its ancestor projects (README `parent`) that
+        it does not declare itself, as `inherited_milestones` and `inherited_epics` (each with `from`, the declaring project).
+        """
         if not project or "/" in project or "\\" in project or project.startswith("."):
             raise ApiError(HTTPStatus.BAD_REQUEST, "project must be a top-level folder name, see list_projects")
         names = [e["name"] for e in self.workspace.list("") if e["kind"] == "dir"]
@@ -1437,7 +1482,51 @@ class McpServer:
         except (FileNotFoundError, UnicodeDecodeError):
             text = ""
         fields, _ = frontmatter(text)
-        return project_model(fields), text
+        model = project_model(fields)
+        model["inherited_milestones"], model["inherited_epics"] = [], []
+        if inherit:
+            have = {"milestones": {m["name"] for m in model["milestones"]}, "epics": {e["name"] for e in model["epics"]}}
+            seen, name = {project}, model["parent"]
+            while name and name not in seen:
+                seen.add(name)
+                try:
+                    parent = self.load_project(name, inherit=False)[0]
+                except ApiError:
+                    break
+                for kind in ("milestones", "epics"):
+                    for item in parent[kind]:
+                        if item["name"] not in have[kind]:
+                            have[kind].add(item["name"])
+                            model["inherited_" + kind].append(dict(item, **{"from": name}))
+                name = parent["parent"]
+        return model, text
+
+    @staticmethod
+    def owner_of(models, start, key, value):
+        """The project whose own list declares milestone/epic `value`, looking from `start` up through its parents."""
+        seen, q = set(), start
+        while q in models and q not in seen:
+            if value in [i["name"] for i in models[q][key + "s"]]:
+                return q
+            seen.add(q)
+            q = models[q]["parent"]
+        return None
+
+    def rolled_up_tasks(self, models, graph, project, key, value):
+        """Tasks of other projects using milestone/epic `value` where it resolves to `project`'s own list."""
+        return [t for name, tasks in graph.items() if name != project and self.owner_of(models, name, key, value) == project
+                for t in tasks if t[key] == value]
+
+    @staticmethod
+    def is_below(models, name, ancestor):
+        """True when `ancestor` is among the parents of project `name`."""
+        seen, q = {name}, models[name]["parent"] if name in models else ""
+        while q and q not in seen:
+            if q == ancestor:
+                return True
+            seen.add(q)
+            q = models[q]["parent"] if q in models else ""
+        return False
 
     def task_paths(self, project):
         """Every task file of a project: tasks/NAME.md and tasks/NAME/README.md."""
@@ -1473,6 +1562,7 @@ class McpServer:
             "priority": fields.get("priority") or "",
             "due": fields.get("due") or "",
             "milestone": fields.get("milestone") or "",
+            "epic": fields.get("epic") or "",
             "tags": split_list(fields.get("tags")),
             "progress": checklist_progress(text),
             "revision": rev,
@@ -1619,10 +1709,11 @@ class McpServer:
                            "them, edit `priorities:` in the project README first." % (value, ", ".join(model["priorities"])))
         if key == "due" and not valid_date(value):
             raise ApiError(HTTPStatus.BAD_REQUEST, "due must be a real date as YYYY-MM-DD, got %r" % value)
-        if key == "milestone" and value not in [m["name"] for m in model["milestones"]]:
-            listed = ", ".join(m["name"] for m in model["milestones"])
-            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown milestone %r; this project's milestones: %s. To add one, "
-                           "extend `milestones:` in the project README first." % (value, listed or "none"))
+        for field, kind in (("milestone", "milestones"), ("epic", "epics")):
+            names = [i["name"] for i in model[kind] + model.get("inherited_" + kind, [])]
+            if key == field and value not in names:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "unknown %s %r; this project's %s (its own and its parent projects'): %s. "
+                               "To add one, extend `%s:` in the project README first." % (field, value, kind, ", ".join(names) or "none", kind))
         return value
 
     # -- tools --
@@ -1633,22 +1724,60 @@ class McpServer:
         for entry in ws.list(""):
             if entry["kind"] == "dir":
                 has_readme = os.path.isfile(os.path.join(ws.root, entry["name"], "README.md"))
-                projects.append({"name": entry["name"], "readme": entry["name"] + "/README.md" if has_readme else None})
+                try:
+                    parent = self.load_project(entry["name"])[0]["parent"] or None
+                except ApiError:
+                    parent = None
+                projects.append({"name": entry["name"], "readme": entry["name"] + "/README.md" if has_readme else None,
+                                 "parent": parent})
         return {"projects": projects}
 
     def tool_get_project(self, args):
         project = self.arg(args, "project")
         model, text = self.load_project(project)
         fields, body = frontmatter(text)
-        _, graph = self.load_graph()
+        models, graph = self.load_graph()
         tasks = graph.get(project, [])
-        milestones = []
-        listed = {m["name"] for m in model["milestones"]}
-        extra = sorted({t["milestone"] for t in tasks if t["milestone"] and t["milestone"] not in listed})
-        for m in model["milestones"] + [{"name": n, "due": ""} for n in extra]:
-            mine = [t for t in tasks if t["milestone"] == m["name"]]
-            closed = sum(1 for t in mine if t["kind"] == "closed")
-            milestones.append(dict(m, listed=m["name"] in listed, total=len(mine), done=closed, open=len(mine) - closed))
+
+        def rolled_up(key, value):
+            """Tasks of sub-projects whose milestone/epic `value` is declared by this project."""
+            return self.rolled_up_tasks(models, graph, project, key, value)
+
+        def grouped(key, declared, inherited):
+            """Own, used-but-unlisted and inherited names, each with progress (tasks done of total).
+
+            An own name counts the sub-projects' tasks that use it too (`from_sub_projects`)."""
+            names = {item["name"] for item in declared}
+            inherited_names = {item["name"] for item in inherited}
+            extra = sorted({t[key] for t in tasks if t[key] and t[key] not in names | inherited_names})
+            out = []
+            rows = [(item, True, None) for item in declared]
+            rows += [({"name": n, "due": ""} if key == "milestone" else {"name": n}, False, None) for n in extra]
+            rows += [({k: v for k, v in item.items() if k != "from"}, True, item["from"]) for item in inherited]
+            for item, listed, source in rows:
+                mine = [t for t in tasks if t[key] == item["name"]]
+                sub = rolled_up(key, item["name"]) if listed and source is None else []
+                every = mine + sub
+                closed = sum(1 for t in every if t["kind"] == "closed")
+                entry = dict(item, listed=listed, total=len(every), done=closed, open=len(every) - closed, from_sub_projects=len(sub))
+                if source:
+                    entry["inherited_from"] = source
+                out.append(entry)
+            return out
+
+        milestones = grouped("milestone", model["milestones"], model["inherited_milestones"])
+        epics = grouped("epic", model["epics"], model["inherited_epics"])
+        sub_projects = []
+        for name in sorted(graph):
+            sub_model = self.load_project(name)[0]
+            if sub_model["parent"] != project or name == project:
+                continue
+            sub_text = self.load_project(name)[1]
+            sub_fields, sub_body = frontmatter(sub_text)
+            sub_tasks = graph[name]
+            closed = sum(1 for t in sub_tasks if t["kind"] == "closed")
+            sub_projects.append({"name": name, "title": title_of(sub_body, name), "status": sub_fields.get("status") or "active",
+                                 "total": len(sub_tasks), "done": closed, "open": len(sub_tasks) - closed})
         return {
             "project": project,
             "title": title_of(body, project),
@@ -1660,6 +1789,9 @@ class McpServer:
             "labels": model["labels"],
             "priorities": model["priorities"],
             "milestones": milestones,
+            "epics": epics,
+            "parent": model["parent"] or None,
+            "sub_projects": sub_projects,
             "task_count": len(tasks),
             "open_task_count": sum(1 for t in tasks if t["kind"] != "closed"),
             "blocked_task_count": sum(1 for t in tasks if t["kind"] != "closed" and t["blocked"]),
@@ -1670,18 +1802,30 @@ class McpServer:
         model, _ = self.load_project(project)
         status = self.arg(args, "status", False)
         milestone = self.arg(args, "milestone", False)
+        epic = self.arg(args, "epic", False)
         tag = self.arg(args, "tag", False)
         flags = {}
-        for key in ("open_only", "blocked"):
+        for key in ("open_only", "blocked", "include_sub_projects"):
             flags[key] = args.get(key)
             if flags[key] is not None and not isinstance(flags[key], bool):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be true or false" % key)
-        _, graph = self.load_graph()
+        models, graph = self.load_graph()
         tasks = list(graph.get(project, []))
+        if flags["include_sub_projects"]:
+            # Tasks of projects below this one. With a milestone or epic filter only those whose name resolves here.
+            below = [n for n in graph if n != project and self.is_below(models, n, project)]
+            for name in below:
+                for t in graph[name]:
+                    if (milestone is None or (milestone and t["milestone"] == milestone
+                                              and self.owner_of(models, name, "milestone", milestone) == project)) and \
+                       (epic is None or (epic and t["epic"] == epic and self.owner_of(models, name, "epic", epic) == project)):
+                        tasks.append(t)
         if status is not None:
             tasks = [t for t in tasks if t["status"] == status]
         if milestone is not None:
             tasks = [t for t in tasks if t["milestone"] == milestone]
+        if epic is not None:
+            tasks = [t for t in tasks if t["epic"] == epic]
         if tag is not None:
             tasks = [t for t in tasks if tag in t["tags"]]
         if flags["open_only"]:
