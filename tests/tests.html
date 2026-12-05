@@ -364,11 +364,11 @@
       const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
       const mk = (title, status, priority) => ({ path: `p/tasks/${title}.md`, title, status, priority, tags: [], milestone: '', epic: '', due: '', files: [], progress: { done: 0, total: 0 },
         relations: { blockedBy: [], blocks: [], related: [] }, fields: new Map(), created: '', estimate: '' });
-      const project = { path: 'p', title: 'P', workflow: wf, labels: [], milestones: [], epics: [], parent: '', status: 'active', warnings: [], writable: false,
+      const project = { path: 'p', title: 'P', readmePath: 'p/README.md', workflow: wf, labels: [], milestones: [], epics: [], parent: '', status: 'active', warnings: [], writable: false,
         tasks: [mk('a', 'todo', 'high'), mk('b', 'done', 'high'), mk('c', 'done', 'high'), mk('d', 'todo', 'low'), mk('e', 'todo', 'normal')] };
       const ctx = new Proxy({}, { get: (_, key) => (key === 'workspace' ? { title: 'WS', projects: [project] } : () => {}) });
       // Open tab: the done "high" tasks are not counted, and the count matches the list.
-      let ui = { layout: 'list', filter: 'open', sort: 'default', query: '', labels: [], statuses: [], priorities: ['high'], milestone: '', blocked: '' };
+      let ui = { tab: 'tasks', layout: 'list', filter: 'open', sort: 'default', query: '', labels: [], statuses: [], priorities: ['high'], milestone: '', blocked: '' };
       let el = Taski.views.projectView(ctx, project, ui);
       const text = el.textContent;
       ok(text.includes('1 of 5'), `header agrees with the list: ${text}`);
