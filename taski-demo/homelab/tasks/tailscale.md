@@ -4,6 +4,9 @@ status: done
 priority: normal
 created: 2026-10-15
 tags: networking
+effort: S
+started: 2026-10-16
+finished: 2026-10-18
 ---
 
 # Reach the lab from anywhere with Tailscale

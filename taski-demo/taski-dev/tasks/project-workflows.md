@@ -6,6 +6,7 @@ created: 2026-10-31
 tags: ui, format
 milestone: MVP
 epic: Format
+started: 2026-11-01
 ---
 
 # Statuses, labels and files per project

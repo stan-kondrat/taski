@@ -18,6 +18,9 @@ no nesting, no multi-line values, no duplicate keys.
 | `priority` | task: one of the project's `priorities`, or none |
 | `due`      | `YYYY-MM-DD`                                  |
 | `created`  | `YYYY-MM-DD`                                  |
+| `started`  | task: `YYYY-MM-DD` work started (see below)   |
+| `finished` | task: `YYYY-MM-DD` it was closed (see below)  |
+| `effort`   | task: one of the project's `efforts`, or none |
 | `tags`     | task labels, comma-separated                  |
 | `milestone`| task: one of the project's `milestones`       |
 | `epic`     | task: one of the project's `epics`             |
@@ -37,6 +40,10 @@ A project README may set its own task statuses, labels, priorities, milestones a
 | `milestones`      | the project's milestones in order, each with an optional `(YYYY-MM-DD)` date |
 | `epics`           | the project's epics, comma-separated, no dates                  |
 | `parent`          | folder name of the project this one is a sub-project of         |
+| `efforts`         | the project's effort sizes, smallest first, each `name=points` (default `S=1, M=3, L=5`) |
+| `value`           | how much the result matters, `1` to `5`                         |
+| `confidence`      | how sure you are to reach it, `1` to `5`                        |
+| `reward`          | what finishing the project gives you, one line                  |
 
 ```
 statuses: backlog, todo, doing, review, done, cancelled
@@ -45,7 +52,22 @@ labels: bug, idea, research
 priorities: urgent, high, medium, low
 milestones: MVP (2026-12-01), Beta, 1.0
 epics: Auth, Billing
+efforts: XS=1, S=2, M=3, L=5, XL=8
+value: 4
+confidence: 3
+reward: 20 paying users, about $180 a month
 ```
+
+Effort is a relative size, like story points: progress can be counted in points, not only in
+tasks. `efforts` may also be plain numbers (`1, 2, 3, 5, 8`), each its own points.
+
+Dates of a task: `created` when it is made, `started` the first time it moves to an active status,
+`finished` when it moves to a closed status (removed when it is reopened; kept when it moves
+between closed statuses). Taski's app and `update_task` fill these in; when you change `status`
+with `write_file`, update them the same way. A date you set by hand is kept.
+
+A milestone's reward (what reaching it gives) goes in the project README's `## Milestones`
+section, one list item per milestone: `- MVP: waitlist open, first signups`.
 
 Without `statuses` a project uses `todo doing blocked done cancelled`. Use only the
 project's statuses in its tasks. New tasks start in the first status that is neither

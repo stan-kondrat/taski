@@ -4,6 +4,8 @@ status: todo
 priority: normal
 created: 2026-10-19
 tags: research
+effort: S
+milestone: MVP
 ---
 
 # Pricing research

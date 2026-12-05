@@ -651,7 +651,10 @@ MCP_INSTRUCTIONS = (
     "write_file or delete_file so a change made meanwhile is never overwritten. Omit "
     "revision in write_file to create a new file.")
 
-TASK_FIELDS = ("status", "priority", "due", "milestone", "epic", "tags")
+TASK_FIELDS = ("status", "priority", "effort", "due", "started", "finished", "milestone", "epic", "tags")
+DATE_FIELDS = ("due", "started", "finished")
+# Effort sizes of a project that lists none, like story points: name=points, smallest first.
+DEFAULT_EFFORTS = "S=1, M=3, L=5"
 # Relations between tasks, like Linear's: tool argument -> frontmatter key. Either task may record one.
 RELATIONS = {"blocked_by": "blocked-by", "blocks": "blocks", "related": "related"}
 RELATION_INVERSE = {"blocked_by": "blocks", "blocks": "blocked_by", "related": "related"}
@@ -786,6 +789,69 @@ def append_to_section(text, heading, line):
     return eol.join(lines)
 
 
+def section_items(text, heading):
+    """Text of the top-level list items inside a `## heading` section."""
+    lines = split_lines(text)
+    want = heading.strip().lower()
+    start, out = -1, []
+    for i in prose_indexes(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", lines[i])
+        if m:
+            if start >= 0 and len(m.group(1)) <= 2:
+                break
+            if start < 0 and len(m.group(1)) == 2 and m.group(2).lower() == want:
+                start = i
+            continue
+        item = re.match(r"^[-*+]\s+(.+?)\s*$", lines[i]) if start >= 0 else None
+        if item:
+            out.append(item.group(1))
+    return out
+
+
+def milestone_rewards(text):
+    """Rewards of milestones from the README's `## Milestones` list: `- MVP: waitlist open`."""
+    out = {}
+    for item in section_items(text, "Milestones"):
+        m = re.match(r"^(?:\*\*(.+?)\*\*|([^:]+?))\s*(?::|\u2014|\u2013)\s*(.+)$", item)
+        if m:
+            name = (m.group(1) or m.group(2)).strip()
+            if name and name not in out:
+                out[name] = m.group(3).strip()
+    return out
+
+
+def efforts_from(value):
+    """Effort sizes with points, in order: `S=1, M=3, L=5`, or bare numbers `1, 2, 3, 5, 8`."""
+    out = []
+    for i, item in enumerate(split_list(value or DEFAULT_EFFORTS)):
+        m = re.match(r"^(.+?)\s*=\s*(\d+(?:\.\d+)?)$", item)
+        name = m.group(1) if m else item
+        points = float(m.group(2)) if m else float(item) if re.match(r"^\d+(\.\d+)?$", item) else i + 1
+        if not any(e["name"] == name for e in out):
+            out.append({"name": name, "points": int(points) if points == int(points) else points})
+    return out
+
+
+def scale(value):
+    """A 1 to 5 rating from the frontmatter, or None."""
+    v = (value or "").strip()
+    return int(v) if v in ("1", "2", "3", "4", "5") else None
+
+
+def status_dates(model, fields, old_status, new_status, day):
+    """The date fields a status change sets (value) or clears (None): `started` the first time the task becomes
+    active, `finished` when it moves from an open or active status to a closed one, removed when it is reopened."""
+    out = {}
+    before, after = status_kind(model, old_status), status_kind(model, new_status)
+    if after == "active" and not fields.get("started"):
+        out["started"] = day
+    if after == "closed" and (before != "closed" or not fields.get("finished")):
+        out["finished"] = day
+    if after != "closed" and "finished" in fields:
+        out["finished"] = None
+    return out
+
+
 def slugify(title):
     text = unicodedata.normalize("NFKD", title.lower())
     text = "".join(c for c in text if not unicodedata.combining(c))
@@ -821,7 +887,8 @@ def project_model(fields):
     priorities = list(dict.fromkeys(split_list(fields.get("priorities")))) or list(DEFAULT_PRIORITIES)
     return {"statuses": statuses, "active": active, "closed": closed, "initial": initial,
             "labels": split_list(fields.get("labels")), "milestones": milestones, "epics": epics,
-            "priorities": priorities, "parent": (fields.get("parent") or "").strip().strip("/")}
+            "priorities": priorities, "parent": (fields.get("parent") or "").strip().strip("/"),
+            "efforts": efforts_from(fields.get("efforts"))}
 
 
 def status_kind(model, status):
@@ -864,6 +931,9 @@ _TASK_PROPS = {
     "status": {"type": "string", "description": "One of the project's statuses (see get_project)"},
     "priority": {"type": "string", "description": "One of the project's priorities, highest first (see get_project); empty clears it"},
     "due": {"type": "string", "description": "Date as YYYY-MM-DD"},
+    "effort": {"type": "string", "description": "One of the project's effort sizes, like story points (see get_project); empty clears it"},
+    "started": {"type": "string", "description": "Date as YYYY-MM-DD the work started. Set automatically the first time the status becomes active"},
+    "finished": {"type": "string", "description": "Date as YYYY-MM-DD the task was finished. Set automatically when the status becomes closed, cleared when it is reopened"},
     "milestone": {"type": "string", "description": "One of the project's milestones (when the task is delivered), or of its parent projects' (see get_project)"},
     "epic": {"type": "string", "description": "One of the project's epics (the theme or feature the task belongs to), or of its parent projects' (see get_project)"},
     "tags": {"type": "array", "items": {"type": "string"}, "description": "The task's labels"},
@@ -879,6 +949,8 @@ _TASK_OUT = {
     "path": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string"},
     "kind": {"type": "string", "enum": ["open", "active", "closed"]}, "priority": {"type": "string"},
     "due": {"type": "string"}, "milestone": {"type": "string"}, "epic": {"type": "string"},
+    "created": {"type": "string"}, "started": {"type": "string"}, "finished": {"type": "string"},
+    "effort": {"type": "string"}, "points": {"type": "number", "description": "Points of the task's effort size, 0 when it has none"},
     "tags": {"type": "array", "items": {"type": "string"}},
     "progress": {"type": "object"}, "revision": {"type": "string"}, "slug": {"type": "string"},
     "sha256": {"type": "string", "description": "SHA-256 of the task file's content"},
@@ -1563,6 +1635,11 @@ class McpServer:
             "due": fields.get("due") or "",
             "milestone": fields.get("milestone") or "",
             "epic": fields.get("epic") or "",
+            "created": fields.get("created") or "",
+            "started": fields.get("started") or "",
+            "finished": fields.get("finished") or "",
+            "effort": fields.get("effort") or "",
+            "points": next((e["points"] for e in model["efforts"] if e["name"] == fields.get("effort")), 0),
             "tags": split_list(fields.get("tags")),
             "progress": checklist_progress(text),
             "revision": rev,
@@ -1707,8 +1784,12 @@ class McpServer:
         if key == "priority" and value not in model["priorities"]:
             raise ApiError(HTTPStatus.BAD_REQUEST, "unknown priority %r; this project's priorities, highest first: %s. To change "
                            "them, edit `priorities:` in the project README first." % (value, ", ".join(model["priorities"])))
-        if key == "due" and not valid_date(value):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "due must be a real date as YYYY-MM-DD, got %r" % value)
+        if key in DATE_FIELDS and not valid_date(value):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a real date as YYYY-MM-DD, got %r" % (key, value))
+        if key == "effort" and value not in [e["name"] for e in model["efforts"]]:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown effort %r; this project's effort sizes, smallest first: %s. To change "
+                           "them, edit `efforts:` in the project README first." % (
+                               value, ", ".join("%s (%s points)" % (e["name"], e["points"]) for e in model["efforts"])))
         for field, kind in (("milestone", "milestones"), ("epic", "epics")):
             names = [i["name"] for i in model[kind] + model.get("inherited_" + kind, [])]
             if key == field and value not in names:
@@ -1743,6 +1824,8 @@ class McpServer:
             """Tasks of sub-projects whose milestone/epic `value` is declared by this project."""
             return self.rolled_up_tasks(models, graph, project, key, value)
 
+        rewards = milestone_rewards(text)
+
         def grouped(key, declared, inherited):
             """Own, used-but-unlisted and inherited names, each with progress (tasks done of total).
 
@@ -1760,6 +1843,10 @@ class McpServer:
                 every = mine + sub
                 closed = sum(1 for t in every if t["kind"] == "closed")
                 entry = dict(item, listed=listed, total=len(every), done=closed, open=len(every) - closed, from_sub_projects=len(sub))
+                entry["points"] = sum(t["points"] for t in every)
+                entry["points_done"] = sum(t["points"] for t in every if t["kind"] == "closed")
+                if key == "milestone" and rewards.get(item["name"]):
+                    entry["reward"] = rewards[item["name"]]
                 if source:
                     entry["inherited_from"] = source
                 out.append(entry)
@@ -1788,6 +1875,10 @@ class McpServer:
             "initial_status": model["initial"],
             "labels": model["labels"],
             "priorities": model["priorities"],
+            "efforts": model["efforts"],
+            "value": scale(fields.get("value")),
+            "confidence": scale(fields.get("confidence")),
+            "reward": (fields.get("reward") or "").strip() or None,
             "milestones": milestones,
             "epics": epics,
             "parent": model["parent"] or None,
@@ -1881,6 +1972,11 @@ class McpServer:
         for key in TASK_FIELDS:
             if key in values:
                 text = set_field(text, key, values[key])
+        day = datetime.date.today().isoformat()
+        for key, value in status_dates(model, {k: values.get(k) for k in DATE_FIELDS if values.get(k)},
+                                       model["initial"], values.get("status", model["initial"]), day).items():
+            if key not in values:
+                text = set_field(text, key, value)
         for kind, names in relations.items():
             text = set_field(text, RELATIONS[kind], ", ".join(names))
         self.workspace.make_dir("%s/tasks" % project)
@@ -1936,6 +2032,12 @@ class McpServer:
             # the lists as they will be on this task, for the cycle check
             final = {kind: relations[kind] if kind in relations else task["_own"][kind] for kind in RELATIONS}
             self.check_no_cycle(task, {k: v or [] for k, v in final.items()}, graph)
+        # A status change also sets or clears `started` and `finished`, unless the caller gives them.
+        old_fields = frontmatter(text)[0]
+        old_status = old_fields.get("status") or "todo"
+        if "status" in checked and checked["status"] != old_status:
+            for key, value in status_dates(model, old_fields, old_status, checked["status"], datetime.date.today().isoformat()).items():
+                checked.setdefault(key, value)
         for key in TASK_FIELDS:  # a fixed order, whatever order the caller used
             if key in checked:
                 text = set_field(text, key, checked[key])

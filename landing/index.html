@@ -19,6 +19,7 @@
         <a href="demo/">Demo</a>
         <a href="releases/">Download</a>
         <a class="hide-sm" href="#how">How it works</a>
+        <a class="hide-sm" href="#motivation">Motivation engine</a>
         <a class="hide-sm" href="#privacy">Privacy</a>
         <a href="https://github.com/stan-kondrat/taski">GitHub</a>
       </nav>
@@ -58,6 +59,129 @@ status:</span> doing
 - [Install log](<span class="c">./install-log.md</span>)</pre>
       </div>
     </div>
+
+    <section id="how">
+      <h2>Files are the source of truth</h2>
+      <div class="two">
+        <div>
+          <p>Each project is a folder. Each task is a folder with a <code>README.md</code> or a single <code>.md</code> file. A short frontmatter block holds status, priority, due date and tags; everything else is free Markdown.</p>
+          <p>Taski only changes the lines it needs to, so your notes, extra fields and an agent's edits stay intact.</p>
+        </div>
+<pre class="tree">taski/
+├── README.md          ## Projects
+├── AGENTS.md          rules for agents
+├── homelab/
+│   ├── README.md      ## Tasks
+│   └── tasks/
+│       ├── k3s-cluster/
+│       │   ├── README.md
+│       │   └── install-log.md
+│       └── tailscale.md
+├── side-business/
+└── tiny-gpt/</pre>
+      </div>
+    </section>
+
+    <section id="motivation">
+      <h2>A motivation engine that keeps you on your goals</h2>
+      <div class="two">
+        <div>
+          <p>Taski reads the history already in your files — when each task was created, started and finished — and answers three questions: <strong>what to work on next</strong>, <strong>why a project stopped moving</strong>, and <strong>what small change could restart it</strong>.</p>
+          <p>Goals come first: priority, milestones, due dates and blockers decide the order. Motivation only nudges — a small, visible win when a project you care about has stalled, finishing what you started, a warning about big tasks with no next step.</p>
+          <p>No AI and no server: plain, readable rules in your browser. The same files on the same day always give the same answer, and every suggestion says why. All inputs are optional — it works from the dates alone.</p>
+        </div>
+        <div class="engine-demo" aria-label="Example project overview">
+          <div class="engine-head"><strong>Side business: Invoicely</strong><span class="health warn">Stagnating</span></div>
+          <div class="engine-label">Next up</div>
+          <ol class="engine-next">
+            <li><span>Landing page with a waitlist</span><em>high priority · moves MVP (1 of 3)</em></li>
+            <li><span>Pricing research</span><em>small, visible result · MVP due in 9 days</em></li>
+          </ol>
+          <div class="engine-insight"><strong>No progress for 14 days</strong><span>Try: finish one small task with a visible result.</span></div>
+          <div class="engine-quest">
+            <div class="engine-head"><strong>MVP</strong><span class="muted">2 tasks to go · 9 days left</span></div>
+            <svg viewBox="0 0 300 90" width="100%" aria-hidden="true">
+              <line x1="10" y1="80" x2="290" y2="80" class="g"/>
+              <line x1="230" y1="8" x2="230" y2="80" class="due"/>
+              <line x1="10" y1="80" x2="230" y2="12" class="target"/>
+              <path d="M10,80 H70 V60 H130 V46 H170" class="done"/>
+              <line x1="170" y1="46" x2="285" y2="12" class="pace"/>
+              <circle cx="170" cy="46" r="3.5" class="dot"/>
+            </svg>
+            <div class="muted small">Unlocks: waitlist open, first signups</div>
+          </div>
+        </div>
+      </div>
+      <div class="grid engine-cards">
+        <div class="card"><h3>Next up, with reasons</h3><p>The best next tasks across projects and per project — each says why, like “overdue 2 days · unblocks 3 tasks”.</p></div>
+        <div class="card"><h3>Project health</h3><p>Moving, slowing, stagnating, overdue milestone or possibly abandoned — with up to three insights, each with one thing to try.</p></div>
+        <div class="card"><h3>Milestones as quests</h3><p>“Finish 2 tasks → waitlist open.” A burn-up chart shows points done, the pace your date needs, and where your pace lands.</p></div>
+        <div class="card"><h3>Effort like story points</h3><p>Size tasks S/M/L or 1, 2, 3, 5, 8 — your scale per project — and track progress in points, not only in tasks.</p></div>
+      </div>
+
+      <h3 class="sub">The math behind it</h3>
+      <div class="formulas">
+        <figure class="formula">
+          <figcaption><span class="f-n">1</span> Motivation</figcaption>
+          <math display="block" aria-label="M equals E times I times V">
+            <mi>M</mi><mo>=</mo><mi>E</mi><mo>&#xD7;</mo><mi>I</mi><mo>&#xD7;</mo><mi>V</mi>
+          </math>
+          <dl class="terms">
+            <dt>E</dt><dd>expectancy — can I do it? <span>(confidence)</span></dd>
+            <dt>I</dt><dd>instrumentality — will it pay off? <span>(reward)</span></dd>
+            <dt>V</dt><dd>valence — do I want it? <span>(value)</span></dd>
+          </dl>
+          <p>Vroom’s expectancy theory. One factor near zero sinks the product, so Taski flags each one on its own.</p>
+          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Expectancy_theory" target="_blank" rel="noopener noreferrer">Expectancy theory<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Victor_Vroom" target="_blank" rel="noopener noreferrer">Victor Vroom<span class="visually-hidden"> (opens in a new window)</span></a></p>
+        </figure>
+
+        <figure class="formula">
+          <figcaption><span class="f-n">2</span> Task score</figcaption>
+          <math display="block" aria-label="S equals P plus D plus G plus U plus N">
+            <mi>S</mi><mo>=</mo><mi>P</mi><mo>+</mo><mi>D</mi><mo>+</mo><mi>G</mi><mo>+</mo><mi>U</mi><mo>+</mo><mi>N</mi>
+          </math>
+          <dl class="terms">
+            <dt>P</dt><dd>priority — up to 40 by rank</dd>
+            <dt>D</dt><dd>due date — +25 overdue, +18 in 3 days</dd>
+            <dt>G</dt><dd>goal — +20 in the next milestone</dd>
+            <dt>U</dt><dd>unblocks — +8 per waiting task</dd>
+            <dt>N</dt><dd>nudges — in progress, value, small wins</dd>
+          </dl>
+          <p>Goals carry the weight; motivation only nudges. Every suggestion lists its top reasons.</p>
+          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Weighted_sum_model" target="_blank" rel="noopener noreferrer">Weighted sum model<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Goal_setting" target="_blank" rel="noopener noreferrer">Goal setting<span class="visually-hidden"> (opens in a new window)</span></a></p>
+        </figure>
+
+        <figure class="formula">
+          <figcaption><span class="f-n">3</span> Forecast</figcaption>
+          <math display="block" aria-label="T hat equals t zero plus L over pi">
+            <mover><mi>T</mi><mo>&#x5E;</mo></mover><mo>=</mo><msub><mi>t</mi><mn>0</mn></msub><mo>+</mo><mfrac><mi>L</mi><mi>&#x3C0;</mi></mfrac>
+            <mspace width="1.2em"/>
+            <msup><mi>&#x3C0;</mi><mo>&#x2217;</mo></msup><mo>=</mo><mfrac><mi>L</mi><mrow><msub><mi>T</mi><mi>d</mi></msub><mo>&#x2212;</mo><msub><mi>t</mi><mn>0</mn></msub></mrow></mfrac>
+          </math>
+          <dl class="terms">
+            <dt>&#x3C0;</dt><dd>pace — points finished per day, last 28 days</dd>
+            <dt>L</dt><dd>points left in the milestone</dd>
+            <dt>T&#x302;, T<sub>d</sub></dt><dd>projected landing, due date</dd>
+          </dl>
+          <p>The burn-up chart draws both: where your pace lands, and the pace the date needs.</p>
+          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Burndown_chart#Burnup_chart" target="_blank" rel="noopener noreferrer">Burn-up chart<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Velocity_(software_development)" target="_blank" rel="noopener noreferrer">Velocity<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Planning_poker" target="_blank" rel="noopener noreferrer">Story points<span class="visually-hidden"> (opens in a new window)</span></a></p>
+        </figure>
+
+        <figure class="formula">
+          <figcaption><span class="f-n">4</span> Momentum</figcaption>
+          <math display="block" aria-label="Delta equals t zero minus t last">
+            <mi>&#x394;</mi><mo>=</mo><msub><mi>t</mi><mn>0</mn></msub><mo>&#x2212;</mo><msub><mi>t</mi><mtext>last</mtext></msub>
+          </math>
+          <dl class="terms rules">
+            <dt>&#x394; &#x2265; 14</dt><dd>stagnating — days since a task was finished</dd>
+            <dt>&#x394; &#x2265; 30</dt><dd>possibly abandoned — days since any task changed</dd>
+            <dt>&#x394; &lt; 7</dt><dd>moving — a task finished this week</dd>
+          </dl>
+          <p>Deterministic rules: the same files on the same day give the same answer. Weights live in <code>motivation.js</code>.</p>
+          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Teresa_Amabile" target="_blank" rel="noopener noreferrer">Progress principle (Amabile)<span class="visually-hidden"> (opens in a new window)</span></a></p>
+        </figure>
+      </div>
+    </section>
 
     <section id="use">
       <h2>How to use Taski</h2>
@@ -147,28 +271,6 @@ status:</span> doing
       </ol>
       <p class="note"><strong>Link to a workspace:</strong> add <code>#/?storage=</code> (<code>http</code>, <code>server</code>, <code>folder</code> or <code>drive</code>) and <code>&amp;path=</code>, for example <code>taski.html#/?storage=server&amp;path=work</code>. <a href="https://github.com/stan-kondrat/taski#url-parameters">All parameters</a>.</p>
       <p class="note"><strong>Private server safety:</strong> <code>server.py</code> has no login. It listens only on <code>127.0.0.1</code>, so reach a remote one through an SSH tunnel (<code>ssh -L 8000:127.0.0.1:8000 your-server</code>) or put it behind a reverse proxy with HTTPS and a password.</p>
-    </section>
-
-    <section id="how">
-      <h2>Files are the source of truth</h2>
-      <div class="two">
-        <div>
-          <p>Each project is a folder. Each task is a folder with a <code>README.md</code> or a single <code>.md</code> file. A short frontmatter block holds status, priority, due date and tags; everything else is free Markdown.</p>
-          <p>Taski only changes the lines it needs to, so your notes, extra fields and an agent's edits stay intact.</p>
-        </div>
-<pre class="tree">taski/
-├── README.md          ## Projects
-├── AGENTS.md          rules for agents
-├── homelab/
-│   ├── README.md      ## Tasks
-│   └── tasks/
-│       ├── k3s-cluster/
-│       │   ├── README.md
-│       │   └── install-log.md
-│       └── tailscale.md
-├── side-business/
-└── tiny-gpt/</pre>
-      </div>
     </section>
 
     <section>

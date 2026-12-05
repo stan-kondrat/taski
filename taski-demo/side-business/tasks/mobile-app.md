@@ -3,6 +3,8 @@ type: task
 status: cancelled
 priority: low
 created: 2026-10-06
+effort: L
+finished: 2026-10-25
 ---
 
 # Build a mobile app

@@ -6,6 +6,7 @@ created: 2026-11-01
 tags: ui, format
 milestone: MVP
 epic: Planning
+started: 2026-11-03
 ---
 
 # Milestones

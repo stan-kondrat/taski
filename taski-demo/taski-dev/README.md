@@ -6,6 +6,9 @@ active-statuses: doing, review
 labels: ui, format, drive, deploy, release
 milestones: MVP (2026-11-30), 1.0
 epics: Format, Planning
+value: 5
+confidence: 4
+reward: A task manager I trust with my own projects
 ---
 
 # Taski development

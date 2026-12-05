@@ -26,7 +26,9 @@
   <script src="../taski_src/tasks.js"></script>
   <script src="../taski_src/projects.js"></script>
   <script src="../taski_src/files.js"></script>
+  <script src="../taski_src/motivation.js"></script>
   <script src="../taski_src/ui/dom.js"></script>
+  <script src="../taski_src/ui/goals.js"></script>
   <script src="../taski_src/ui/views.js"></script>
   <script>
   (async function () {
@@ -136,6 +138,163 @@
       eq(t.progress, { done: 1, total: 2 });
       eq(t.files.map((f) => f.path), ['p/tasks/hello/notes.md', null]);
       eq(parseTask('p/tasks/x.md', 'no title', '').title, 'x');
+    });
+
+    test('parseTask reads dates and effort', () => {
+      const t = parseTask('p/tasks/x.md', '---\nstatus: done\ncreated: 2026-10-05\nstarted: 2026-11-05\nfinished: 2026-11-23\neffort: M\n---\n# X', '');
+      eq([t.created, t.started, t.finished, t.effort], ['2026-10-05', '2026-11-05', '2026-11-23', 'M']);
+      eq(parseTask('p/tasks/y.md', '---\nstarted: soon\n---\n# Y', '').started, ''); // only real YYYY-MM-DD dates
+    });
+
+    test('statusDates: started once, finished on close, cleared on reopen', () => {
+      const { statusDates, workflowFrom } = Taski.tasks;
+      const wf = workflowFrom(new Map([['statuses', 'backlog, todo, doing, review, done, cancelled'], ['active-statuses', 'doing, review']]));
+      const mk = (front) => parseTask('p/tasks/x.md', `---\n${front}\n---\n# X`, '');
+      const day = '2026-12-05';
+      eq(statusDates(wf, mk('status: todo'), 'doing', day), [['started', day]]);
+      eq(statusDates(wf, mk('status: doing\nstarted: 2026-11-01'), 'review', day), []); // a typed or earlier start is kept
+      eq(statusDates(wf, mk('status: doing\nstarted: 2026-11-01'), 'done', day), [['finished', day]]);
+      eq(statusDates(wf, mk('status: todo'), 'done', day), [['finished', day]]); // never started: no start date
+      eq(statusDates(wf, mk('status: done\nfinished: 2026-11-20'), 'cancelled', day), []); // closed to closed keeps it
+      eq(statusDates(wf, mk('status: done\nfinished: 2026-11-20'), 'todo', day), [['finished', null]]);
+      eq(statusDates(wf, mk('status: done\nstarted: 2026-11-01\nfinished: 2026-11-20'), 'doing', day), [['finished', null]]);
+    });
+
+    test('effortsFrom: sizes with points, numbers, default', () => {
+      const { effortsFrom, effortPoints, workflowFrom, DEFAULT_WORKFLOW } = Taski.tasks;
+      eq(effortsFrom(''), [{ name: 'S', points: 1 }, { name: 'M', points: 3 }, { name: 'L', points: 5 }]);
+      eq(effortsFrom('1, 2, 3, 5, 8').map((e) => e.points), [1, 2, 3, 5, 8]);
+      eq(effortsFrom('XS, S=2, M'), [{ name: 'XS', points: 1 }, { name: 'S', points: 2 }, { name: 'M', points: 3 }]);
+      eq([effortPoints(DEFAULT_WORKFLOW, 'L'), effortPoints(DEFAULT_WORKFLOW, 'XL'), effortPoints(DEFAULT_WORKFLOW, '')], [5, 0, 0]);
+      eq(workflowFrom(new Map([['efforts', 'S=2, L=13']])).efforts.map((e) => e.points), [2, 13]);
+    });
+
+    test('milestoneRewards reads the ## Milestones list', () => {
+      const { milestoneRewards } = Taski.tasks;
+      const text = '---\ntype: project\n---\n# P\n\n## Milestones\n\n- **MVP**: waitlist open\n- Beta — first payment\n- 1.0\n\n## Tasks\n\n- Later: not a milestone\n';
+      eq([...milestoneRewards(text)], [['MVP', 'waitlist open'], ['Beta', 'first payment']]);
+    });
+
+    // A project in memory for the motivation engine: `tasks` maps a slug to its frontmatter lines.
+    const mkProject = (tasks, readme = {}) => {
+      const { workflowFrom, milestonesFrom, linkRelations } = Taski.tasks;
+      const fields = new Map(Object.entries({ statuses: 'todo, doing, done, cancelled', ...readme }));
+      const p = {
+        path: 'p', status: readme.status || 'active', workflow: workflowFrom(fields), milestones: milestonesFrom(fields),
+        value: Number(readme.value) || 0, confidence: Number(readme.confidence) || 0, reward: readme.reward || '',
+        tasks: Object.entries(tasks).map(([slug, front]) => parseTask(`p/tasks/${slug}.md`, `---\n${front}\n---\n# ${slug}\n`, '')),
+      };
+      linkRelations([p]);
+      return p;
+    };
+    const TODAY = '2026-12-05';
+
+    test('motivation: signals count delivered work, not cancelled', () => {
+      const { projectSignals } = Taski.motivation;
+      const p = mkProject({
+        a: 'status: done\neffort: L\nfinished: 2026-12-03',
+        b: 'status: done\neffort: S\nfinished: 2026-11-20',
+        c: 'status: cancelled\neffort: L\nfinished: 2026-12-04',
+        d: 'status: doing\neffort: M\nstarted: 2026-11-01',
+        e: 'status: todo\ncreated: 2026-10-01',
+      });
+      const s = projectSignals(p, TODAY);
+      eq([s.open, s.active, s.done7, s.done30, s.lastFinished, s.daysSinceFinished], [2, 1, 1, 2, '2026-12-03', 2]);
+      eq(s.points30, 6); // L=5 + S=1; the cancelled L does not count
+      eq(s.weeks.map((w) => w.tasks), [0, 0, 0, 0, 0, 1, 0, 1]); // b, 15 days ago, is two weeks back
+      eq(s.weeks[7].week, '2026-11-29');
+      eq(s.stuck.map((t) => t.slug), ['d']); // started 34 days ago
+      eq(s.health, 'moving');
+    });
+
+    test('motivation: health order', () => {
+      const { projectSignals } = Taski.motivation;
+      const h = (tasks, readme) => projectSignals(mkProject(tasks, readme), TODAY).health;
+      eq(h({ a: 'status: todo\ncreated: 2026-12-01' }, { status: 'paused' }), 'inactive');
+      eq(h({ a: 'status: done\nfinished: 2026-12-01' }), 'finished');
+      eq(h({ a: 'status: todo\ncreated: 2026-10-01' }), 'abandoned'); // 65 days since anything
+      eq(h({ a: 'status: todo\ncreated: 2026-11-10\nmilestone: MVP' }, { milestones: 'MVP (2026-12-01)' }), 'overdue-milestone');
+      eq(h({ a: 'status: todo\ncreated: 2026-11-10', b: 'status: done\nfinished: 2026-11-15' }), 'stagnating'); // 20 days since a finish
+      eq(h({ a: 'status: todo\ncreated: 2026-11-30', b: 'status: done\nfinished: 2026-11-25' }), 'steady');
+    });
+
+    test('motivation: milestone forecast at the current pace', () => {
+      const { projectSignals } = Taski.motivation;
+      // 14 points done in the last 28 days = 0.5 a day; 5 points left -> 10 days -> Dec 15, after the Dec 10 date.
+      const p = mkProject({
+        a: 'status: done\neffort: L\nmilestone: MVP\ncreated: 2026-11-01\nfinished: 2026-11-20',
+        b: 'status: done\neffort: L\nfinished: 2026-11-25',
+        c: 'status: done\neffort: M\nfinished: 2026-12-01',
+        d: 'status: done\neffort: S\nmilestone: MVP\nfinished: 2026-12-02',
+        e: 'status: todo\neffort: L\nmilestone: MVP',
+        f: 'status: cancelled\neffort: L\nmilestone: MVP',
+      }, { milestones: 'MVP (2026-12-10), Beta' });
+      const [mvp, beta] = projectSignals(p, TODAY).milestones;
+      eq([mvp.total, mvp.done, mvp.points, mvp.pointsDone, mvp.pointsLeft], [3, 2, 11, 6, 5]);
+      eq([mvp.pace, mvp.projected, mvp.state, mvp.daysLate, mvp.paceNeeded], [0.5, '2026-12-15', 'late', 5, 1]);
+      eq(mvp.burnup, [{ day: '2026-11-20', points: 5, tasks: 1 }, { day: '2026-12-02', points: 6, tasks: 2 }]);
+      eq([mvp.start, mvp.reward], ['2026-11-01', '']);
+      eq(beta.state, 'empty');
+    });
+
+    test('motivation: insights name the problem and one thing to try', () => {
+      const { projectSignals, projectInsights } = Taski.motivation;
+      const p = mkProject({
+        big: 'status: todo\neffort: L\ncreated: 2026-11-10',
+        small: 'status: todo\neffort: S\ncreated: 2026-11-10',
+        old: 'status: done\nfinished: 2026-11-15',
+      }, { value: '5' });
+      const s = projectSignals(p, TODAY);
+      const found = projectInsights(p, s, TODAY, 10);
+      eq(found.map((i) => i.id), ['progress-starvation', 'large-without-steps', 'reward-unclear']);
+      eq(found[0].title, 'No progress for 20 days');
+      eq(found[0].suggestion, 'Finish one small task with a visible result: "small".');
+      eq(found[1].tasks, ['p/tasks/big.md']);
+      eq(projectInsights(p, s, TODAY).length, 3); // the default limit
+      const blocked = mkProject({ a: 'status: todo\ncreated: 2026-12-01\nblocked-by: b', b: 'status: todo\ncreated: 2026-12-01\nblocked-by: a' });
+      eq(projectInsights(blocked, projectSignals(blocked, TODAY), TODAY).map((i) => i.id), ['all-blocked']);
+    });
+
+    test('motivation: ranking is goal first, with reasons', () => {
+      const { projectSignals, rankTasks } = Taski.motivation;
+      const p = mkProject({
+        low: 'status: todo\npriority: low\ncreated: 2026-12-01',
+        top: 'status: todo\npriority: high\nmilestone: MVP\ncreated: 2026-12-01',
+        late: 'status: todo\npriority: normal\ndue: 2026-12-03\ncreated: 2026-12-01',
+        key: 'status: todo\npriority: normal\nblocks: low\ncreated: 2026-12-01',
+        wait: 'status: todo\npriority: high\nblocked-by: key\ncreated: 2026-12-01',
+        done: 'status: done\nmilestone: MVP\nfinished: 2026-12-04',
+      }, { milestones: 'MVP (2026-12-12)' });
+      const ranked = rankTasks(p, projectSignals(p, TODAY), TODAY);
+      eq(ranked.map((r) => r.task.slug), ['top', 'late', 'key']); // `low` and `wait` wait on `key`
+      eq(ranked[0].reasons, ['high priority', 'moves MVP (1 of 2)', 'MVP due in 7 days']);
+      eq(ranked[1].reasons, ['overdue 2 days']);
+      eq(ranked[2].reasons, ['unblocks 2 tasks']); // `low` (written here) and `wait` (written there)
+      // a task whose status says it waits is not suggested either
+      const held = mkProject({ a: 'status: blocked\ncreated: 2026-12-01', b: 'status: todo\ncreated: 2026-12-01' }, { statuses: 'todo, blocked, doing, done' });
+      eq(rankTasks(held, projectSignals(held, TODAY), TODAY).map((r) => r.task.slug), ['b']);
+      eq([projectSignals(held, TODAY).ready, projectSignals(held, TODAY).blocked], [1, 1]);
+    });
+
+    test('motivation: a stuck project lifts its small tasks', () => {
+      const { projectSignals, rankTasks } = Taski.motivation;
+      const p = mkProject({
+        big: 'status: todo\npriority: normal\neffort: L\ncreated: 2026-11-10',
+        small: 'status: todo\npriority: normal\neffort: S\ncreated: 2026-11-10',
+      });
+      const ranked = rankTasks(p, projectSignals(p, TODAY), TODAY);
+      eq(ranked.map((r) => [r.task.slug, r.reasons]), [['small', ['small, visible result']], ['big', ['large, no steps yet']]]);
+    });
+
+    test('motivation: analyze the demo workspace', async () => {
+      const { analyze } = Taski.motivation;
+      const ws = await loadWorkspace(httpStorage('../taski-demo/'));
+      const a = analyze(ws, TODAY);
+      const biz = a.projects.find((r) => r.project.path === 'side-business');
+      eq([biz.signals.health, biz.signals.lastFinished], ['abandoned', '2026-10-24']);
+      eq(biz.signals.nextMilestone.name, 'MVP');
+      ok(a.next.length > 0 && a.next.length <= 5, 'some suggestions');
+      ok(a.next.every((x) => x.reasons.length <= 3), 'at most 3 reasons');
     });
 
     test('compareTasks puts doing and high priority first', () => {
@@ -583,12 +742,16 @@
     test('loads the sample workspace over HTTP using manifests only', async () => {
       const ws = await loadWorkspace(httpStorage('../taski-demo/'));
       eq(ws.warnings, []);
-      eq(ws.projects.map((p) => p.path).sort(), ['homelab', 'side-business', 'taski-dev', 'tiny-gpt']);
+      eq(ws.projects.map((p) => p.path).sort(), ['homelab', 'side-business', 'side-business-mobile', 'taski-dev', 'tiny-gpt']);
       const lab = ws.projects.find((p) => p.path === 'homelab');
       eq(lab.tasks.length, 5);
       eq(lab.tasks[0].title, 'Run a k3s cluster on the Pis');
       const biz = ws.projects.find((p) => p.path === 'side-business');
       eq(biz.tasks.map((t) => t.status).sort(), ['blocked', 'cancelled', 'doing', 'done', 'todo', 'todo']);
+      eq([biz.value, biz.confidence, biz.reward], [4, 3, '20 paying users at $9/month, about $180 a month']);
+      eq(biz.milestones.map((m) => `${m.name}|${m.reward}`), ['MVP|waitlist open, first signups', 'Paid launch|first paying customer']);
+      const interviews = biz.tasks.find((t) => t.slug === 'interviews');
+      eq([interviews.effort, interviews.started, interviews.finished], ['M', '2026-10-06', '2026-10-24']);
       const gpt = ws.projects.find((p) => p.path === 'tiny-gpt');
       eq([gpt.tasks.length, gpt.tasks[0].title], [6, 'Write a byte-pair encoding tokenizer']);
     });

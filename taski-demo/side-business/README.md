@@ -1,6 +1,10 @@
 ---
 type: project
 status: active
+milestones: MVP (2026-12-14), Paid launch
+value: 4
+confidence: 3
+reward: 20 paying users at $9/month, about $180 a month
 ---
 
 # Side business: Invoicely
@@ -8,6 +12,11 @@ status: active
 A tiny SaaS that turns a Markdown file into a clean PDF invoice and emails it.
 Target: freelancers who live in their editor. Goal for this quarter: 20 paying
 users at $9/month.
+
+## Milestones
+
+- MVP: waitlist open, first signups
+- Paid launch: first paying customer
 
 ## Tasks
 

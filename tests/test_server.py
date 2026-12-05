@@ -17,6 +17,8 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import server  # noqa: E402
 
+TODAY = __import__("datetime").date.today().isoformat()
+
 
 class ServerTest(unittest.TestCase):
     @classmethod
@@ -189,6 +191,52 @@ class McpTest(unittest.TestCase):
             with open(os.path.join(base, rel), "w") as f:
                 f.write(text)
 
+    def test_dates_effort_and_goal(self):
+        self.plan()
+        readme = os.path.join(self.root, "alpha", "README.md")
+        with open(readme) as f:
+            text = f.read()
+        with open(readme, "w") as f:
+            f.write(text.replace("labels: bug, idea\n", "labels: bug, idea\nefforts: 1, 2, 3, 5, 8\nvalue: 4\nconfidence: 9\nreward: 20 users\n")
+                    + "\n## Milestones\n\n- **MVP**: waitlist open\n- Beta \u2014 first payment\n")
+        mcp = self.scoped()
+        path = os.path.join(self.root, "alpha", "tasks", "three.md")
+        # backlog -> doing stamps started; doing -> done stamps finished; done -> backlog clears finished, keeps started
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/three.md", fields={"status": "doing", "effort": "5"})
+        self.assertFalse(err, task)
+        self.assertEqual((task["started"], task["finished"], task["effort"], task["points"]), (TODAY, "", "5", 5))
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/three.md", fields={"status": "done"})
+        self.assertEqual((task["started"], task["finished"]), (TODAY, TODAY))
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/three.md", fields={"status": "backlog"})
+        self.assertEqual((task["started"], task["finished"]), (TODAY, ""))
+        self.assertNotIn("finished:", self.slurp(path))
+        # dates the caller gives win over the automatic ones
+        err, task = self.call(mcp, "update_task", path="alpha/tasks/three.md", fields={"status": "done", "finished": "2026-11-02"})
+        self.assertEqual(task["finished"], "2026-11-02")
+        # checks: effort must be one of the project's, dates must be real
+        before = self.slurp(path)
+        for fields in ({"effort": "XL"}, {"started": "soon"}, {"finished": "2026-02-30"}):
+            self.assertTrue(self.call(mcp, "update_task", path="alpha/tasks/three.md", fields=fields)[0], fields)
+        err, message = self.call(mcp, "update_task", path="alpha/tasks/three.md", fields={"effort": "XL"})
+        self.assertIn("1 (1 points), 2 (2 points)", message)
+        self.assertEqual(self.slurp(path), before)
+        # a task created straight into a closed status is finished but never started; into an active one, started
+        err, task = self.call(mcp, "create_task", project="alpha", title="Quick win", status="done", effort="1")
+        self.assertFalse(err, task)
+        self.assertEqual((task["created"], task["started"], task["finished"], task["points"]), (TODAY, "", TODAY, 1))
+        err, task = self.call(mcp, "create_task", project="alpha", title="Going", status="review")
+        self.assertEqual((task["started"], task["finished"]), (TODAY, ""))
+        # the project's goal fields, effort sizes and milestone rewards and points
+        project = self.call(mcp, "get_project", project="alpha")[1]
+        self.assertEqual((project["value"], project["confidence"], project["reward"]), (4, None, "20 users"))
+        self.assertEqual([e["points"] for e in project["efforts"]], [1, 2, 3, 5, 8])
+        mvp, beta = project["milestones"][:2]
+        self.assertEqual((mvp["reward"], beta["reward"]), ("waitlist open", "first payment"))
+        self.assertEqual((mvp["points"], mvp["points_done"]), (0, 0))
+        # without `efforts` a project uses S, M, L
+        self.assertEqual([(e["name"], e["points"]) for e in server.efforts_from("")], [("S", 1), ("M", 3), ("L", 5)])
+        self.assertEqual(server.efforts_from("XS, S=2, M"), [{"name": "XS", "points": 1}, {"name": "S", "points": 2}, {"name": "M", "points": 3}])
+
     def test_epics_and_sub_projects(self):
         self.plan()
         with open(os.path.join(self.root, "alpha", "README.md")) as f:
@@ -324,8 +372,9 @@ class McpTest(unittest.TestCase):
         self.assertEqual((task["status"], task["kind"], task["due"], task["tags"]), ("review", "active", "2026-12-24", ["bug"]))
         with open(path) as f:
             text = f.read()
+        # moving to an active status stamps `started` (done -> review also reopens it: no `finished` to clear here)
         self.assertEqual(text, "---\ntype: task\nstatus: review\nmilestone: MVP\nextra: keep me\npriority: high\n"
-                               "due: 2026-12-24\ntags: bug\n---\n# One\n\n- [x] a\n- [ ] b\n")
+                               "due: 2026-12-24\nstarted: %s\ntags: bug\n---\n# One\n\n- [x] a\n- [ ] b\n" % TODAY)
         # clearing removes the line and keeps the rest
         err, task = self.call(mcp, "update_task", path="alpha/tasks/one.md", fields={"milestone": None, "due": ""},
                               revision=task["revision"])
@@ -479,7 +528,7 @@ class McpTest(unittest.TestCase):
         err, task = self.call(mcp, "update_task", path="alpha/tasks/a.md",
                               fields={"related": ["d", "beta/x"], "blocks": "c", "status": "doing"})
         self.assertFalse(err, task)
-        self.assertEqual(self.slurp(path), "---\nstatus: doing\nblocks: c\nrelated: d, beta/x\n---\n# A\n")
+        self.assertEqual(self.slurp(path), "---\nstatus: doing\nstarted: %s\nblocks: c\nrelated: d, beta/x\n---\n# A\n" % TODAY)
         self.assertEqual([r["slug"] for r in task["related"]], ["d", "x"])
         self.assertEqual([(r["slug"], r["declared_here"]) for r in task["blocked_by"]], [("b", False)])
         self.assertTrue(task["blocked"])
@@ -487,7 +536,7 @@ class McpTest(unittest.TestCase):
         err, task = self.call(mcp, "update_task", path="alpha/tasks/a.md",
                               fields={"blocked_by": ["alpha/tasks/c/README.md".replace("c/README.md", "d.md")], "related": None})
         self.assertFalse(err, task)
-        self.assertEqual(self.slurp(path), "---\nstatus: doing\nblocks: c\nblocked-by: d\n---\n# A\n")
+        self.assertEqual(self.slurp(path), "---\nstatus: doing\nstarted: %s\nblocks: c\nblocked-by: d\n---\n# A\n" % TODAY)
         self.assertEqual([r["slug"] for r in task["blocked_by"]], ["d", "b"])  # d here, b written on b
         # refusals write nothing
         before = self.slurp(path)

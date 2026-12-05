@@ -154,6 +154,24 @@ function sectionLinks(text, heading) {
 }
 
 /**
+ * Text of the top-level list items (`- item`, `* item`) inside a `## heading` section.
+ * @param {string} text
+ * @param {string} heading
+ * @returns {string[]}
+ */
+function sectionItems(text, heading) {
+  const lines = splitLines(text);
+  const range = sectionRange(lines, heading);
+  if (!range) return [];
+  const items = [];
+  for (let i = range[0]; i < range[1]; i++) {
+    const m = /^[-*+]\s+(.+?)\s*$/.exec(lines[i]);
+    if (m) items.push(m[1]);
+  }
+  return items;
+}
+
+/**
  * Append a line to the end of a `## heading` section, creating the section
  * at the end of the file if needed.
  * @param {string} text
@@ -402,5 +420,5 @@ function slugify(title) {
     .slice(0, 60) || 'untitled';
 }
 
-Taski.markdown = { parseFrontmatter, setField, getTitle, sectionLinks, appendToSection, withoutSection, checklist, setCheckbox, escapeHtml, renderMarkdown, slugify };
+Taski.markdown = { parseFrontmatter, setField, getTitle, sectionLinks, sectionItems, appendToSection, withoutSection, checklist, setCheckbox, escapeHtml, renderMarkdown, slugify };
 })(window.Taski = window.Taski || {});

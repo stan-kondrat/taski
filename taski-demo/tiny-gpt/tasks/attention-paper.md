@@ -4,6 +4,9 @@ status: done
 priority: normal
 created: 2026-10-03
 tags: reading, theory
+effort: S
+started: 2026-10-03
+finished: 2026-10-09
 ---
 
 # Read "Attention Is All You Need"

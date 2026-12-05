@@ -6,6 +6,7 @@ created: 2026-11-29
 tags: ui, format
 milestone: 1.0
 epic: Planning
+started: 2026-11-29
 ---
 
 # Epics and sub-projects

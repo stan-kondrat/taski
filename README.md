@@ -71,15 +71,16 @@ agent can read and edit the same workspace. The agent gets the same limits as th
 | Tool | What it does |
 |------|--------------|
 | `list_projects` | The project folders the agent may use, each with its `parent` when it is a sub-project. |
-| `get_project` | A project's statuses, labels, priorities (highest first), milestones and epics with progress (done of total), and its `parent` project and `sub_projects`. |
-| `list_tasks` | Tasks with status, priority, due date, milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
+| `get_project` | A project's statuses, labels, priorities (highest first), effort sizes with points, goal (`value`, `confidence`, `reward`), milestones (with their reward) and epics with progress (done of total, in tasks and in points), and its `parent` project and `sub_projects`. |
+| `list_tasks` | Tasks with status, priority, effort and points, dates (`created`, `started`, `finished`, `due`), milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
 | `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, epic, tags and relations. |
-| `update_task` | Change `status`, `priority`, `due`, `milestone`, `epic`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
+| `update_task` | Change `status`, `priority`, `effort`, `due`, `started`, `finished`, `milestone`, `epic`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
 | `list_files` | Files and folders of a folder, or the whole tree with `recursive`. Each file has `size`, `updated_at` (UTC), `revision` and, with `hash`, `sha256`; `since` lists only files updated at or after a time. See [Catching up](#catching-up). |
 | `read_file`, `write_file`, `make_folder`, `move_file`, `delete_file` | Plain file access for everything else. |
 
 `create_task` and `update_task` check values against the project: a status must be one of its
-`statuses`, a priority one of its `priorities`, a milestone one of its `milestones`, an epic one of its `epics`, a date a real `YYYY-MM-DD`. A refusal says
+`statuses`, a priority one of its `priorities`, a milestone one of its `milestones`, an epic one of its `epics`, an effort one of its `efforts`, a date a real `YYYY-MM-DD`. A status change also sets `started` (the first time the task
+becomes active) and `finished` (when it is closed; removed when reopened), unless the call gives them. A refusal says
 what is allowed, so the agent can correct itself. `write_file` and `update_task` refuse to
 overwrite a file that changed since the agent read it (the `revision` from `read_file` or
 `list_tasks`). Every tool carries MCP annotations (read-only, destructive, idempotent) so
@@ -160,6 +161,25 @@ moved file keeps its hash, a `touch` changes `updated_at` but not `sha256`. `sin
 lists only files updated since then, so it cannot show deletions. Hashes are cached while a file's
 stat is unchanged, so repeated full listings read only files that changed.
 
+## Goals and momentum
+
+Taski reads the task history in your files (the `created`, `started` and `finished` dates it fills in when a
+status changes) and shows, without any AI or server:
+
+- **Next up**: the tasks to do next, across projects on the start page and on each project's Overview (its
+  start page, with the README's description), each with why
+  ("high priority · moves MVP (1 of 3) · due in 2 days"). Goal first: priority, milestones, due dates and
+  blockers decide; a small win is lifted only when a project has stalled. The **Suggested** sort uses the same order.
+- **Health** of each project (moving, slowing, stagnating, overdue milestone, possibly abandoned), a bar per
+  week of finished tasks, and up to three **insights**, each with one thing to try.
+- **Milestones as quests**: what is left in tasks and in effort points, what reaching it unlocks (the
+  `## Milestones` list in the project README), and a burn-up chart of points done against the line needed
+  to make its date, with where the current pace lands.
+
+Set a project's **value**, **confidence** and **reward** under Settings › Goal, and give tasks an **effort**
+(like story points; each project picks its sizes). Everything is optional: with none of it, Taski still
+works from the dates alone. The rules and weights are in `taski_src/motivation.js`.
+
 ## URL parameters
 
 Everything goes after the `#`, which browsers never send to the web server. The route
@@ -174,7 +194,7 @@ taski.html#/p/jsbedded?storage=server&path=work&project=jsbedded&tab=files
 | `storage` | `http`, `server`, `folder`, `files` or `drive` (see below) |
 | `path` | depends on `storage`, see below |
 | `project` | show only this project (its folder name). Without it, every project is shown. Opening the workspace goes straight to that project. |
-| `tab` | tab of the open project (`tasks`, `files`, `settings`, `about`) or task (`files`) |
+| `tab` | tab of the open project (`tasks`, `files`, `settings`; without it, the project's overview) or task (`files`) |
 
 | `storage` | `path` means | Default path | Opens |
 |---|---|---|---|

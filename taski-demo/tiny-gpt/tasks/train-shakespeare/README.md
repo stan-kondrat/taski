@@ -5,6 +5,7 @@ priority: high
 due: 2026-11-21
 created: 2026-10-12
 tags: pytorch, training
+effort: L
 ---
 
 # Train on Tiny Shakespeare

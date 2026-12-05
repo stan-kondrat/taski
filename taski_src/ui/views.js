@@ -7,9 +7,11 @@
 const { h, select, toggleFold } = Taski.dom;
 const { parseFrontmatter, renderMarkdown, withoutSection } = Taski.markdown;
 const { basename, dirname, join, resolveRelative } = Taski.path;
-const { DEFAULT_WORKFLOW, LINEAR_PRIORITIES, RELATION_FIELDS, epicsFrom, formatMilestones, isBlocked, milestonesFrom, priorityRank, splitList, statusKind, today } = Taski.tasks;
+const { DEFAULT_EFFORTS, DEFAULT_WORKFLOW, LINEAR_PRIORITIES, RELATION_FIELDS, SCALE, effortPoints, epicsFrom, formatMilestones, isBlocked, milestonesFrom, priorityRank, splitList, statusKind, today } = Taski.tasks;
 const { epicsOf, groupTasks, milestonesOf } = Taski.projects;
 const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski.files;
+const { analyze } = Taski.motivation;
+const goals = Taski.goals;
 
 /**
  * @typedef {Object} ListUi   Remembered per project while the page is open.
@@ -24,7 +26,7 @@ const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski
  * @property {string} [scope]  'own' lists only the project's own tasks; anything else also lists its sub-projects' tasks. From the address (`scope=own`).
  * @property {string} [blocked] One of BLOCKED_FILTERS; '' for all tasks; kept in this browser. Blocked means any blocker is not closed; blockers are tasks holding up a task that is not closed.
  * @property {string} layout   'list' | 'board' | 'graph'
- * @property {string} [tab]    'tasks' | 'files' | 'about' | 'settings'; set from the URL.
+ * @property {string} [tab]    'overview' | 'tasks' | 'files' | 'settings'; set from the URL.
  */
 
 /**
@@ -51,10 +53,13 @@ const { canPreview, fileKind, listAttachments, projectOwner, taskOwner } = Taski
 /** Sort choices for the task list: key → label. Created / Updated, newest or oldest first. */
 const SORTS = {
   default: 'Default order',
+  suggested: 'Suggested, best next first',
   'created-desc': 'Created, newest first',
   'created-asc': 'Created, oldest first',
   'updated-desc': 'Updated, newest first',
   'updated-asc': 'Updated, oldest first',
+  'finished-desc': 'Finished, newest first',
+  'started-desc': 'Started, newest first',
   'priority-desc': 'Priority, highest first',
   'priority-asc': 'Priority, lowest first',
 };
@@ -62,9 +67,31 @@ const SORT_KEY = 'taski.sort';
 const BLOCKED_KEY = 'taski.blocked';
 const BLOCKED_FILTERS = { blocked: 'blocked', unblocked: 'not blocked', blockers: 'blockers', ready: 'not blocked blockers' };
 
-/** When a task was created (ms since the epoch, from `created:`); 0 when it has none. @param {import('../tasks.js').Task} t */
-function createdAt(t) {
-  const ms = Date.parse(t.fields.get('created') || '');
+/**
+ * The engine's suggestion for each open, ready task (by path), from the last `runEngine`: its score and
+ * reasons drive the "Suggested" sort. Blocked and closed tasks have none.
+ * @type {Map<string, import('../motivation.js').Suggestion>}
+ */
+let suggestedByPath = new Map();
+
+/**
+ * Run the motivation engine over the workspace for today and remember its suggestions for sorting.
+ * The workspace is edited in place, so this runs on every render; it is pure arithmetic over loaded tasks.
+ * @param {import('../projects.js').Workspace} ws
+ */
+function runEngine(ws) {
+  const result = analyze(ws, today(), { limit: 5, perProject: 2 });
+  suggestedByPath = new Map(result.projects.flatMap((r) => r.next.map((x) => [x.task.path, x])));
+  return result;
+}
+
+/**
+ * A task's `created`, `started` or `finished` date as ms since the epoch; 0 when it has none.
+ * @param {import('../tasks.js').Task} t
+ * @param {'created' | 'started' | 'finished'} [key]
+ */
+function createdAt(t, key = 'created') {
+  const ms = Date.parse(key === 'created' ? t.fields.get('created') || '' : t[key]);
   return Number.isNaN(ms) ? 0 : ms;
 }
 
@@ -77,22 +104,31 @@ function createdAt(t) {
  */
 function sortTasks(tasks, sort, rankOf = () => 0) {
   const [by, dir] = sort.split('-');
+  if (by === 'suggested') {
+    // Ready tasks by score, best first; the rest (blocked or closed) after them, in the order they came.
+    const score = (/** @type {import('../tasks.js').Task} */ t) => suggestedByPath.get(t.path)?.score;
+    return tasks.map((t, i) => ({ t, i, v: score(t) })).sort((a, b) =>
+      (Number(a.v === undefined) - Number(b.v === undefined)) || ((b.v ?? 0) - (a.v ?? 0)) || a.i - b.i).map((x) => x.t);
+  }
   if (by === 'priority') {
     const sign = dir === 'asc' ? -1 : 1;
     return tasks.map((t, i) => ({ t, i, v: rankOf(t) })).sort((a, b) =>
       (!a.v - !b.v) || (a.v - b.v) * sign || a.i - b.i).map((x) => x.t);
   }
-  if (by !== 'created' && by !== 'updated') return tasks;
-  const time = (/** @type {import('../tasks.js').Task} */ t) => (by === 'created' ? createdAt(t) : t.updated || 0);
+  if (by !== 'created' && by !== 'updated' && by !== 'started' && by !== 'finished') return tasks;
+  const time = (/** @type {import('../tasks.js').Task} */ t) => (by === 'updated' ? t.updated || 0 : createdAt(t, /** @type {any} */ (by)));
   const sign = dir === 'asc' ? 1 : -1;
   return tasks.map((t, i) => ({ t, i, v: time(t) })).sort((a, b) =>
     (!a.v - !b.v) || (a.v - b.v) * sign || a.i - b.i).map((x) => x.t);
 }
 
-/** The date shown on a row while a Created / Updated sort is active. @param {import('../tasks.js').Task} t @param {string} sort */
+/** The note shown on a row while a Suggested, Created, Started, Finished or Updated sort is active. @param {import('../tasks.js').Task} t @param {string} sort */
 function stampFor(t, sort) {
   const by = sort.split('-')[0];
+  if (by === 'suggested') return suggestedByPath.get(t.path)?.reasons.join(' · ') || '';
   if (by === 'created') return t.fields.get('created') ? `created ${t.fields.get('created')}` : 'no created date';
+  if (by === 'started') return t.started ? `started ${t.started}` : 'not started';
+  if (by === 'finished') return t.finished ? `finished ${t.finished}` : 'not finished';
   if (by === 'updated') return t.updated ? `updated ${new Date(t.updated).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'updated unknown';
   return '';
 }
@@ -204,9 +240,9 @@ const taskHref = (path) => {
   return p ? `#/t/${encodePath(p.prefix)}/${encodePath(path.slice(p.path.length + 1))}` : `#/t/${encodePath(path)}`;
 };
 /** @param {string} path */
-/** @param {string} path @param {string} [tab]  'files' or 'settings'; the task list when left out. */
+/** @param {string} path @param {string} [tab]  'tasks', 'files' or 'settings'; the overview (the start page) when left out. */
 const projectHref = (path, tab, scope) => {
-  const query = [tab && tab !== 'tasks' ? `tab=${tab}` : '', scope === 'own' ? 'scope=own' : ''].filter(Boolean).join('&');
+  const query = [tab && tab !== 'overview' ? `tab=${tab}` : '', scope === 'own' ? 'scope=own' : ''].filter(Boolean).join('&');
   return `#/p/${encodePath(urlPrefix(path))}${query ? `?${query}` : ''}`;
 };
 /** @param {string} path */
@@ -413,6 +449,7 @@ function taskRow(ctx, t, project, showProject = false, stamp = '') {
     h(`span.${statusClass(workflowOf(project), t.status).replace(/ /g, '.')}.status-pill`, { title: 'Status: change it on the task page' }, t.status),
     h('a.title', { href: taskHref(t.path) }, t.title),
     priorityChip(t, project),
+    t.effort ? h('span.effort', { title: `Effort ${t.effort}${effortPoints(workflowOf(project), t.effort) ? ` · ${effortPoints(workflowOf(project), t.effort)} points` : ''}` }, t.effort) : null,
     showProject && project ? h('a.proj', { href: projectHref(project.path) }, project.title) : null,
     milestoneChip(ctx, t, project),
     epicChip(ctx, t, project),
@@ -460,6 +497,8 @@ function quickForm(placeholder, button, onSubmit, ...extra) {
 /** @param {ViewContext} ctx */
 function overviewView(ctx) {
   const ws = ctx.workspace;
+  const engine = runEngine(ws);
+  const reportOf = new Map(engine.projects.map((r) => [r.project, r]));
   const items = allTasks(ws).filter((x) => x.project.status !== 'archived' && isOpen(x.task, x.project));
   const now = today();
   const soonStr = today(new Date(Date.now() + 7 * 864e5));
@@ -494,9 +533,20 @@ function overviewView(ctx) {
   });
   drawFocus();
 
+  const totals = engine.totals;
+  const stat = (/** @type {string} */ label, /** @type {string} */ value, /** @type {string} */ title, cls = '') =>
+    h(`div.metric${cls}`, { title }, h('span.label', null, label), h('span.value', null, value));
   return h('section.view', null,
     h('h1', null, ws.title),
     warningBox(ws.warnings),
+    live.length ? h('div.metrics', null,
+      stat('Done this week', String(totals.done7), 'Tasks finished in the last 7 days, cancelled ones left out'),
+      stat('In progress', String(totals.active), 'Open tasks in an active status'),
+      stat('Projects moving', `${totals.moving} of ${totals.live}`, 'Projects with a task finished in the last 7 days, of those with open tasks'),
+      stat('Overdue', String(totals.overdue), 'Open tasks past their due date', totals.overdue ? '.bad' : '')) : null,
+    engine.next.length ? [
+      h('h2', null, 'Next up', h('span.muted.small.h-note', null, ' best next tasks across projects')),
+      h('section.panel.next-panel', null, goals.nextUpList(engine.next, { hrefOf: taskHref, projectHrefOf: projectHref, showProject: true }))] : null,
     h('h2.with-sort', null, 'Focus', focus.length ? focusSort : null),
     focus.length ? focusList : h('p.muted', null, items.length ? 'Nothing in progress, high priority or due this week.' : 'No open tasks.'),
     h('h2', null, 'Projects'),
@@ -515,8 +565,13 @@ function overviewView(ctx) {
           const overdue = open.filter((t) => t.due && t.due < now).length;
           const next = p.milestones.find((m) => m.listed && unfinished(milestoneProgress(p, m.name)));
           const nextProgress = next ? milestoneProgress(p, next.name) : null;
+          const report = reportOf.get(p);
+          const sig = report?.signals;
+          const lastDone = sig ? (sig.daysSinceFinished === null ? 'nothing finished yet' : sig.daysSinceFinished === 0 ? 'last done today' : `last done ${sig.daysSinceFinished}d ago`) : '';
           return h(`li.card${p.status === 'archived' ? '.archived' : ''}`, null,
-            h('a', { href: projectHref(p.path) }, h('strong', null, p.title)),
+            h('div.card-head', null, h('a', { href: projectHref(p.path) }, h('strong', null, p.title)), sig ? goals.healthBadge(sig) : null),
+            sig && sig.health !== 'inactive' ? h('span.muted.small', null, p.value ? [goals.dots(p.value, 'Value'), ' · '] : null, lastDone) : null,
+            sig && sig.health !== 'inactive' ? goals.weekBars(sig.weeks, { height: 18, barWidth: 10 }) : null,
             h('span.muted', null, `${open.length} open · ${p.tasks.length - open.length} closed`),
             next && nextProgress
               ? h('span.next-milestone', { title: 'Next milestone' }, h('span.milestone', null, next.name),
@@ -548,6 +603,13 @@ function projectSettings(ctx, project, open) {
   const milestones = input(fm.get('milestones') || '', 'MVP (2026-12-01), Beta, 1.0');
   const epics = input(fm.get('epics') || '', 'Auth, Billing, Onboarding');
   const priorities = input(fm.get('priorities') || '', wf.priorities.join(', '));
+  const efforts = input(fm.get('efforts') || '', DEFAULT_EFFORTS);
+  const rating = (/** @type {number} */ value, /** @type {string[]} */ names) => /** @type {HTMLSelectElement} */ (h('select', { disabled: !ctx.storage.canWrite },
+    h('option', { value: '', selected: !value }, '— not set'),
+    SCALE.map((n, i) => h('option', { value: n, selected: value === i + 1 }, `${n} · ${names[i]}`))));
+  const value = rating(project.value, ['nice to have', 'minor', 'useful', 'important', 'essential']);
+  const confidence = rating(project.confidence, ['unlikely', 'doubtful', 'maybe', 'likely', 'sure']);
+  const reward = input(fm.get('reward') || '', '20 paying users, about $180 a month');
   // A project cannot sit under itself or under one of its own sub-projects.
   const tree = Taski.projects.projectTree(ctx.workspace.projects);
   const below = new Set();
@@ -585,6 +647,10 @@ function projectSettings(ctx, project, open) {
           milestones: formatMilestones(milestonesFrom(new Map([['milestones', milestones.value]]))),
           epics: epicsFrom(new Map([['epics', epics.value]])).map((e) => e.name).join(', '),
           parent: parent.value,
+          value: value.value,
+          confidence: confidence.value,
+          reward: reward.value.replace(/\s+/g, ' '),
+          efforts: splitList(efforts.value).join(', '),
         });
       } finally {
         form.classList.remove('busy');
@@ -603,6 +669,13 @@ function projectSettings(ctx, project, open) {
     h('span.hint', null, 'When: delivery checkpoints, comma-separated. Add a date in brackets: MVP (2026-12-01). Tasks pick one in their Milestone field; tasks of sub-projects can pick it too, and count toward its progress.')),
   h('label.wide', null, 'Epics', epics,
     h('span.hint', null, 'What: themes or large features, comma-separated, no dates. Tasks pick one in their Epic field (sub-projects too); an epic can span several milestones.')),
+  h('label.wide', null, 'Effort sizes', efforts,
+    h('span.hint', null, `Like story points: each size with the points it counts for, smallest first (XS=1, S=2, M=3, L=5, XL=8), or plain numbers (1, 2, 3, 5, 8). Empty uses ${DEFAULT_EFFORTS}. Charts can count points done, not only tasks.`)),
+  h('h3.wide', null, 'Goal'),
+  h('label', null, 'Value', value, h('span.hint', null, 'How much the result matters to you.')),
+  h('label', null, 'Confidence', confidence, h('span.hint', null, 'How sure you are that you can reach it.')),
+  h('label.wide', null, 'Reward', reward,
+    h('span.hint', null, 'What finishing gives you, in one line. Rewards of single milestones go in the README, under ## Milestones: "- MVP: waitlist open".')),
   h('label.wide', null, 'Parent project', parent,
     h('span.hint', null, 'Where: make this a sub-project of another project. It keeps its own statuses, milestones and epics, and shows under the parent in the sidebar.')),
   ctx.storage.canWrite ? h('div.actions', null, h('button.primary', { type: 'submit' }, 'Save settings'),
@@ -795,7 +868,9 @@ function board(ctx, project, tasks) {
  * @param {ListUi} ui
  */
 function projectView(ctx, project, ui) {
-  const tab = ui.tab || 'tasks';
+  const tab = ui.tab || 'overview';
+  const engine = runEngine(ctx.workspace);
+  const report = engine.projects.find((r) => r.project === project);
   ui.statuses ||= [];
   ui.priorities ||= [];
   if (!ui.sort) {
@@ -975,7 +1050,7 @@ function projectView(ctx, project, ui) {
   const prioField = prioritySelect(project.workflow, project.workflow.priorities.includes('normal') ? 'normal' : '');
   const prioSel = /** @type {HTMLSelectElement} */ (prioField.querySelector('select'));
   const dueIn = /** @type {HTMLInputElement} */ (h('input', { type: 'date' }));
-  const estIn = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: '30m, 3h, 1d' }));
+  const effortSel = /** @type {HTMLSelectElement} */ (effortSelect(project.workflow, ''));
   const msSel = /** @type {HTMLSelectElement} */ (select('', ['', ...milestonesOf(project).map((m) => m.name)]));
   const epicSel = /** @type {HTMLSelectElement} */ (select('', ['', ...epicsOf(project).map((e) => e.name)]));
   const tagsIn = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: project.labels.join(', ') || 'bug, idea' }));
@@ -990,7 +1065,7 @@ function projectView(ctx, project, ui) {
       if (!v) return;
       /** @type {HTMLElement} */ (e.currentTarget).classList.add('busy');
       await ctx.createTask(project, v, singleFile.checked, {
-        status: statusSel.value, priority: prioSel.value, due: dueIn.value, estimate: estIn.value.trim(),
+        status: statusSel.value, priority: prioSel.value, due: dueIn.value, effort: effortSel.value,
         milestone: msSel.value, epic: epicSel.value, tags: splitList(tagsIn.value), description: descIn.value,
       });
       newTask.close();
@@ -1001,7 +1076,7 @@ function projectView(ctx, project, ui) {
   field('Status', statusSel),
   field('Priority', prioField),
   field('Due', dueIn),
-  field('Estimate', estIn),
+  field('Effort', effortSel),
   field('Milestone', msSel),
   field('Epic', epicSel),
   field('Labels', tagsIn),
@@ -1025,7 +1100,7 @@ function projectView(ctx, project, ui) {
       ...parentChain(ctx, project).flatMap((p) => [h('a', { href: projectHref(p.path) }, p.title), ' › '])),
     h('h1', null, project.title, project.status !== 'active' ? h('span.tag', null, project.status) : null,
       h('div.tabs.project-tabs', { role: 'tablist', 'aria-label': 'Project' },
-      [['tasks', 'Tasks'], ['files', 'Files'], ['about', 'About']].map(([id, label]) =>
+      [['overview', 'Overview'], ['tasks', 'Tasks'], ['files', 'Files']].map(([id, label]) =>
         h(`a.tab${tab === id ? '.on' : ''}`, { href: projectHref(project.path, id, ui.scope), role: 'tab', 'aria-selected': tab === id ? 'true' : 'false' }, label))),
       h('span.head-actions', null,
         ctx.storage.canWrite
@@ -1034,7 +1109,7 @@ function projectView(ctx, project, ui) {
               : h('button.small.primary.add-task', { type: 'button', onclick: () => { titleInput.form?.reset(); newTask.showModal(); titleInput.focus(); } }, '+ Add task'))
           : null,
         h(`a.button.small.settings-btn${tab === 'settings' ? '.on' : ''}`, {
-          href: projectHref(project.path, tab === 'settings' ? 'tasks' : 'settings', ui.scope),
+          href: projectHref(project.path, tab === 'settings' ? 'overview' : 'settings', ui.scope),
           title: 'Statuses, labels, milestones, epics, parent project and visibility',
         }, 'Settings'),
         ctx.storage.canWrite
@@ -1051,11 +1126,13 @@ function projectView(ctx, project, ui) {
           : null)),
     archived ? h('p.archived-note', null, 'This project is archived: it is left out of Focus and folded away in the sidebar.') : null,
     warningBox(project.warnings),
-    tab === 'about' ? h('section.panel.notes', null,
-        notes.trim()
-          ? h('div.md', { html: renderMarkdown(notes, { resolveLink: linkResolver(ctx.workspace, project.readmePath) }) })
-          : h('p.muted', null, 'No description yet.'),
-        h('p.path', null, h('a', { href: fileHref(project.readmePath) }, project.readmePath)))
+    tab === 'overview' ? projectOverview(ctx, project, report, engine.today, ui,
+        h('section.panel.notes.about', null,
+          h('h3', null, 'About'),
+          notes.trim()
+            ? h('div.md', { html: renderMarkdown(notes, { resolveLink: linkResolver(ctx.workspace, project.readmePath) }) })
+            : h('p.muted', null, 'No description yet.'),
+          h('p.path', null, h('a', { href: fileHref(project.readmePath) }, project.readmePath))))
       : tab === 'files' ? filesPanel(ctx, projectOwner(project), 'Project files', false)
       : tab === 'settings' ? projectSettings(ctx, project, true)
       : h('div.tasks-tab', null,
@@ -1080,6 +1157,54 @@ function projectView(ctx, project, ui) {
           statusBar,
           h('h4', null, 'Labels'),
           labelBar))));
+}
+
+/**
+ * A project's start page: how it is doing, what to do next, what the rules found, each milestone as a
+ * quest with a burn-up chart, and the README's description. An archived project (which the engine
+ * leaves out) shows only the description.
+ * @param {ViewContext} ctx
+ * @param {import('../projects.js').Project} project
+ * @param {import('../motivation.js').ProjectReport | undefined} report
+ * @param {string} day  Today, as the engine saw it.
+ * @param {Record<string, any>} ui  The project view's state; `goalMilestone` is the milestone in the chart.
+ * @param {HTMLElement} about  The project description.
+ */
+function projectOverview(ctx, project, report, day, ui, about) {
+  if (!report) return h('div.project-overview', null, about);
+  const s = report.signals;
+  const titles = new Map(report.project.tasks.map((t) => [t.path, t.title]));
+  const quests = s.milestones.filter((f) => f.state !== 'empty');
+  if (!quests.some((f) => f.name === ui.goalMilestone)) ui.goalMilestone = (s.nextMilestone || quests[0])?.name || '';
+  const questsBox = h('div.quests');
+  const chartBox = h('div.chart-box');
+  const drawMilestones = () => {
+    questsBox.replaceChildren(...quests.slice(0, 4).map((f) => goals.questCard(f, day, {
+      current: f === s.nextMilestone,
+      selected: f.name === ui.goalMilestone,
+      next: report.next.filter((x) => x.task.milestone === f.name),
+      onSelect: () => { ui.goalMilestone = f.name; drawMilestones(); },
+    })));
+    const shown = quests.find((f) => f.name === ui.goalMilestone);
+    chartBox.replaceChildren(shown ? goals.burnupChart(shown, day) : '');
+  };
+  drawMilestones();
+  const open = project.tasks.filter((t) => isOpen(t, project)).length;
+  return h('div.project-overview', null,
+  h('section.panel.goals', null,
+  h('div.goals-head', null, goals.healthBadge(s), h('span.muted.small.reason', null, s.healthReason),
+    h('a.small.all-tasks', { href: projectHref(project.path, 'tasks', ui.scope) }, `All ${open} open task${open === 1 ? '' : 's'} →`)),
+  goals.summaryStrip(s),
+  h('div.goal-cols', null,
+    h('section.goal-col', null, h('h3', null, 'Next up'),
+      goals.nextUpList(report.next.slice(0, 3), { hrefOf: taskHref, projectHrefOf: projectHref })),
+    report.insights.length
+      ? h('section.goal-col', null, h('h3', null, 'Insights'), goals.insightCards(report.insights, taskHref, titles))
+      : h('section.goal-col', null, h('h3', null, 'Insights'), h('p.muted.small', null, 'Nothing to flag. Keep going.'))),
+  quests.length
+    ? h('section.goal-milestones', null, h('h3', null, 'Milestones', h('span.muted.small.h-note', null, ' points done toward each, and what it unlocks')), questsBox, chartBox)
+    : h('p.muted.small', null, 'Add milestones in Settings to see a goal chart: what is left, by when, and what it unlocks.')),
+  about);
 }
 
 /**
@@ -1573,6 +1698,40 @@ function relativeTo(fromFile, path) {
 }
 
 /**
+ * Whole days from one `YYYY-MM-DD` to another.
+ * @param {string} from
+ * @param {string} to
+ */
+function daysBetween(from, to) {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 864e5);
+}
+
+/**
+ * How long a task took or has been going, from its dates: "took 18 days", "started 3 days ago".
+ * @param {import('../tasks.js').Task} task
+ */
+function durationNote(task) {
+  const days = (/** @type {number} */ n) => `${n} day${n === 1 ? '' : 's'}`;
+  const start = task.started || task.created;
+  if (task.finished && start && task.finished >= start) return `took ${days(daysBetween(start, task.finished))}`;
+  if (task.started && !task.finished) return `started ${days(daysBetween(task.started, today()))} ago`;
+  return '';
+}
+
+/**
+ * A select of the project's effort sizes, with their points, and "none".
+ * @param {import('../tasks.js').Workflow} wf
+ * @param {string} value
+ * @param {Record<string, any>} attrs
+ */
+function effortSelect(wf, value, attrs = {}) {
+  return h('select', attrs,
+    h('option', { value: '', selected: !value }, '— none'),
+    wf.efforts.map((e) => h('option', { value: e.name, selected: e.name === value }, e.name === String(e.points) ? e.name : `${e.name} · ${e.points} pt`)),
+    value && !wf.efforts.some((e) => e.name === value) ? h('option', { value, selected: true }, `${value} (not in the list)`) : null);
+}
+
+/**
  * @param {ViewContext} ctx
  * @param {import('../tasks.js').Task} task
  * @param {import('../projects.js').Project | undefined} project
@@ -1614,7 +1773,10 @@ function taskView(ctx, task, project, ui) {
     input.addEventListener('change', () => ctx.setCheck(task, Number(input.dataset.check), input.checked));
   }
 
-  const known = new Set(['type', 'status', 'priority', 'due', 'created', 'tags', 'milestone', 'epic', ...Object.values(RELATION_FIELDS)]);
+  const known = new Set(['type', 'status', 'priority', 'due', 'created', 'started', 'finished', 'effort', 'tags', 'milestone', 'epic', ...Object.values(RELATION_FIELDS)]);
+  const wf = workflowOf(project);
+  const dateInput = (/** @type {string} */ key, /** @type {string} */ value) => h('input', { type: 'date', value, disabled: w, onchange: field(key) });
+  const took = durationNote(task);
   const extra = [...task.fields].filter(([k]) => !known.has(k));
 
   return h('section.view.task', null,
@@ -1627,18 +1789,24 @@ function taskView(ctx, task, project, ui) {
           ? filesPanel(ctx, taskOwner(task, project), 'Files')
           : body.childElementCount ? body : h('p.muted', null, 'No description.'),
         h('div.actions', null,
-          h('span.path', null, task.path, task.fields.get('created') ? ` · created ${task.fields.get('created')}` : ''))),
+          h('span.path', null, task.path))),
       h('aside.filters.task-side', { 'aria-label': 'Task details' },
         h('div.filters-head', null, h('h3', null, 'Details'),
           h('button.small.icon', { type: 'button', title: 'Hide details', 'aria-label': 'Hide details', onclick: () => toggleFold('right'), html: SIDEBAR_ICON })),
         h('div.meta', null,
           h('label', null, 'Status', statusSelect(ctx, task, project)),
-          h('label', null, 'Priority', prioritySelect(workflowOf(project), task.priority, { disabled: w, onchange: field('priority') })),
-          h('label', null, 'Due', h('input', { type: 'date', value: task.due, disabled: w, onchange: field('due') })),
+          h('label', null, 'Priority', prioritySelect(wf, task.priority, { disabled: w, onchange: field('priority') })),
+          h('label', null, 'Effort', effortSelect(wf, task.effort, { disabled: w, onchange: field('effort') })),
+          h('label', null, 'Due', dateInput('due', task.due)),
           h('label', null, 'Milestone', milestoneSelect(task, project, { disabled: w, onchange: field('milestone') })),
           h('label', null, 'Epic', epicSelect(task, project, { disabled: w, onchange: field('epic') })),
           h('div.field.grow', null, h('span', null, 'Labels'), labelEditor(ctx, task, project)),
-          progress(task.progress)),
+          progress(task.progress),
+          h('details.dates', { open: task.started || task.finished ? true : null },
+            h('summary', null, 'Dates', took ? h('span.muted', null, ` · ${took}`) : null),
+            h('label', null, 'Created', dateInput('created', task.created)),
+            h('label', null, 'Started', dateInput('started', task.started), h('span.hint', null, 'Set when it first moves to in progress.')),
+            h('label', null, 'Finished', dateInput('finished', task.finished), h('span.hint', null, 'Set when it is closed; cleared when reopened.')))),
         extra.length ? h('dl.extra', null, extra.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])) : null,
         relationsPanel(ctx, task, project))));
 }

@@ -4,6 +4,8 @@ status: blocked
 priority: high
 created: 2026-10-20
 tags: payments, backend
+effort: L
+milestone: Paid launch
 ---
 
 # Stripe Checkout and webhooks

@@ -6,6 +6,7 @@ created: 2026-10-30
 tags: release
 milestone: MVP
 blocked-by: milestones, project-workflows
+started: 2026-11-02
 ---
 
 # Ship the MVP

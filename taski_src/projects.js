@@ -7,7 +7,7 @@
 const { appendToSection, getTitle, parseFrontmatter, sectionLinks, setField, slugify } = Taski.markdown;
 const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
 const { ForbiddenError, NotFoundError } = Taski.storage;
-const { linkRelations, loadTask, epicsFrom, milestonesFrom, splitList, taskComparator, workflowFrom } = Taski.tasks;
+const { linkRelations, loadTask, epicsFrom, milestoneRewards, milestonesFrom, splitList, taskComparator, workflowFrom } = Taski.tasks;
 
 /**
  * @typedef {Object} FileText
@@ -27,6 +27,9 @@ const { linkRelations, loadTask, epicsFrom, milestonesFrom, splitList, taskCompa
  * @property {import('./tasks.js').Milestone[]} milestones  From the README's `milestones` field, then the ones tasks use.
  * @property {import('./tasks.js').Epic[]} epics  From the README's `epics` field, then the ones tasks use.
  * @property {string} parent       Folder of the parent project (README `parent`), or empty for a top-level project.
+ * @property {number} value        How much the result matters, 1 to 5 (README `value`), or 0 when not set.
+ * @property {number} confidence   How sure you are to reach it, 1 to 5 (README `confidence`), or 0 when not set.
+ * @property {string} reward       What finishing gives you (README `reward`), or empty.
  * @property {{milestones: (import('./tasks.js').Milestone & {from: string})[], epics: (import('./tasks.js').Epic & {from: string})[]}} [inherited]
  *   Milestones and epics of ancestor projects this project does not declare itself (`from` is the declaring project); set by `linkInheritance`.
  * @property {{milestone: Map<string, SubTask[]>, epic: Map<string, SubTask[]>}} [sub]
@@ -106,6 +109,12 @@ function linkedFolder(fromFile, href) {
   return /\.md$/i.test(p) ? dirname(p) : p;
 }
 
+/** A 1 to 5 rating from the frontmatter, or 0 for none or anything else. @param {string | undefined} value */
+function scale(value) {
+  const n = Number((value || '').trim());
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : 0;
+}
+
 /**
  * @param {import('./storage/storage.js').Storage} storage
  * @param {string} path
@@ -166,6 +175,8 @@ async function loadProject(storage, path) {
   if (strayPriorities.length) warnings.push(`Tasks use priorities this project does not list: ${strayPriorities.join(', ')}. Move them under Settings.`);
   const labels = [...new Set([...splitList(fm?.fields.get('labels')), ...tasks.flatMap((t) => t.tags).sort()])];
   const milestones = milestonesFrom(fm?.fields);
+  const rewards = readme ? milestoneRewards(readme.text) : new Map();
+  for (const m of milestones) if (rewards.has(m.name)) m.reward = rewards.get(m.name);
   for (const name of [...new Set(tasks.map((t) => t.milestone).filter(Boolean))].sort()) {
     if (!milestones.some((m) => m.name === name)) milestones.push({ name, due: '', listed: false });
   }
@@ -186,6 +197,9 @@ async function loadProject(storage, path) {
     milestones,
     epics,
     parent: (fm?.fields.get('parent') || '').trim().replace(/^\/+|\/+$/g, ''),
+    value: scale(fm?.fields.get('value')),
+    confidence: scale(fm?.fields.get('confidence')),
+    reward: (fm?.fields.get('reward') || '').trim(),
     files: readme ? sectionLinks(readme.text, 'Files').map((l) => ({ text: l.text, href: l.href, path: resolveRelative(readmePath, l.href) })) : [],
     tasks: tasks.sort(taskComparator(workflow)),
     warnings,

@@ -3,7 +3,7 @@
 (function (Taski) {
 'use strict';
 
-const { checklist, getTitle, parseFrontmatter, setCheckbox, setField, sectionLinks, slugify, appendToSection } = Taski.markdown;
+const { checklist, getTitle, parseFrontmatter, setCheckbox, setField, sectionItems, sectionLinks, slugify, appendToSection } = Taski.markdown;
 const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
 const { NotFoundError } = Taski.storage;
 
@@ -12,6 +12,11 @@ const STATUSES = ['todo', 'doing', 'blocked', 'done', 'cancelled'];
 const DEFAULT_PRIORITIES = ['high', 'normal', 'low'];
 /** The "Linear-style" preset offered in a project's Settings. */
 const LINEAR_PRIORITIES = ['urgent', 'high', 'medium', 'low'];
+/** Effort sizes of a project that lists none, with their points: `efforts: S=1, M=3, L=5`. */
+const DEFAULT_EFFORTS = 'S=1, M=3, L=5';
+/** A project's `value` and `confidence`: 1 (low) to 5 (high). */
+const SCALE = ['1', '2', '3', '4', '5'];
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * A project's task statuses, from its README frontmatter:
@@ -23,7 +28,43 @@ const LINEAR_PRIORITIES = ['urgent', 'high', 'medium', 'low'];
  * @property {Set<string>} closed
  * @property {string} initial   Status of new tasks: the first open one.
  * @property {string[]} priorities  The project's `priorities`, highest first; a task may also have none.
+ * @property {Effort[]} efforts  The project's effort sizes, smallest first; a task may also have none.
  */
+
+/**
+ * An effort size, like a story-point value: a name and the points it counts for.
+ * @typedef {Object} Effort
+ * @property {string} name
+ * @property {number} points
+ */
+
+/**
+ * Effort sizes from a project's `efforts` field, in order. Each item is a name with its points
+ * (`S=1, M=3, L=5`) or a bare number that is its own points (`1, 2, 3, 5, 8`). A name without
+ * points counts as its position (1, 2, 3...).
+ * @param {string | undefined} value
+ * @returns {Effort[]}
+ */
+function effortsFrom(value) {
+  /** @type {Effort[]} */
+  const out = [];
+  splitList(value || DEFAULT_EFFORTS).forEach((item, i) => {
+    const m = /^(.+?)\s*=\s*(\d+(?:\.\d+)?)$/.exec(item);
+    const name = m ? m[1] : item;
+    const points = m ? Number(m[2]) : /^\d+(\.\d+)?$/.test(item) ? Number(item) : i + 1;
+    if (!out.some((e) => e.name === name)) out.push({ name, points });
+  });
+  return out;
+}
+
+/**
+ * Points of a task's effort in its project, or 0 when it has none or one the project does not list.
+ * @param {Workflow} wf
+ * @param {string} effort
+ */
+function effortPoints(wf, effort) {
+  return wf.efforts.find((e) => e.name === effort)?.points || 0;
+}
 
 /** @param {string | undefined} value */
 function splitList(value) {
@@ -46,7 +87,7 @@ function workflowFrom(fields = new Map()) {
   const active = pick('active-statuses', ['doing']).filter((s) => !closed.includes(s));
   const initial = statuses.find((s) => !active.includes(s) && !closed.includes(s)) || statuses[0];
   const priorities = splitList(fields.get('priorities'));
-  return { statuses, active: new Set(active), closed: new Set(closed), initial, priorities: priorities.length ? priorities : DEFAULT_PRIORITIES };
+  return { statuses, active: new Set(active), closed: new Set(closed), initial, priorities: priorities.length ? priorities : DEFAULT_PRIORITIES, efforts: effortsFrom(fields.get('efforts')) };
 }
 
 const DEFAULT_WORKFLOW = workflowFrom();
@@ -79,7 +120,27 @@ function priorityOrder(wf, priority) {
  * @property {string} name
  * @property {string} due     `YYYY-MM-DD`, or empty.
  * @property {boolean} listed  In the project README's `milestones`, not only used by tasks.
+ * @property {string} [reward]  What reaching it gives, from the README's `## Milestones` section.
  */
+
+/**
+ * Rewards of milestones from a project README's `## Milestones` section, one per list item:
+ * `- MVP: waitlist open, first signups`. The name may be in bold: `- **MVP**: ...`.
+ * @param {string} text  Project README.
+ * @returns {Map<string, string>}
+ */
+function milestoneRewards(text) {
+  /** @type {Map<string, string>} */
+  const out = new Map();
+  for (const item of sectionItems(text, 'Milestones')) {
+    const m = /^(?:\*\*(.+?)\*\*|([^:]+?))\s*(?::|—|–)\s*(.+)$/.exec(item);
+    if (m) {
+      const name = (m[1] || m[2]).trim();
+      if (name && !out.has(name)) out.set(name, m[3].trim());
+    }
+  }
+  return out;
+}
 
 /**
  * Milestones from the project README's `milestones` field, in order. Each item
@@ -151,6 +212,10 @@ function statusKind(wf, status) {
  * @property {string} status
  * @property {string} priority
  * @property {string} due
+ * @property {string} created     `YYYY-MM-DD` the task was created, or empty.
+ * @property {string} started     `YYYY-MM-DD` it first moved to an active status, or empty.
+ * @property {string} finished    `YYYY-MM-DD` it moved to a closed status, or empty while open.
+ * @property {string} effort      One of the project's `efforts` (like `M` or `3`), or empty.
  * @property {string} milestone   Name of the project milestone, or empty.
  * @property {string} epic        Name of the project epic, or empty.
  * @property {string[]} tags
@@ -182,6 +247,36 @@ function statusKind(wf, status) {
  * @property {string[]} missing  Names in the task's own fields that match no task.
  */
 
+/** A `YYYY-MM-DD` value, or empty for anything else. @param {string | undefined} value */
+function dateField(value) {
+  const v = (value || '').trim();
+  return DATE_RE.test(v) ? v : '';
+}
+
+
+/**
+ * The date fields a status change sets or clears, so a task keeps its own history:
+ * - `started` is set the first time it moves to an active status (kept after that);
+ * - `finished` is set when it moves from an open or active status to a closed one,
+ *   and cleared when it is reopened. Moving between closed statuses keeps it.
+ * Dates the user typed are kept: `started` is never overwritten.
+ * @param {Workflow} wf
+ * @param {Task} task
+ * @param {string} status  The new status.
+ * @param {string} [day]   `YYYY-MM-DD`, today by default.
+ * @returns {[string, string | null][]}  Field and new value, or null to remove it.
+ */
+function statusDates(wf, task, status, day = today()) {
+  /** @type {[string, string | null][]} */
+  const out = [];
+  const from = statusKind(wf, task.status);
+  const to = statusKind(wf, status);
+  if (to === 'active' && !task.started) out.push(['started', day]);
+  if (to === 'closed' && (from !== 'closed' || !task.finished)) out.push(['finished', day]);
+  if (to !== 'closed' && task.fields.has('finished')) out.push(['finished', null]);
+  return out;
+}
+
 /**
  * @param {string} path
  * @param {string} text
@@ -205,6 +300,10 @@ function parseTask(path, text, rev, updated = 0) {
     status: fm.fields.get('status') || 'todo',
     priority: fm.fields.get('priority') || '',
     due: fm.fields.get('due') || '',
+    created: dateField(fm.fields.get('created')),
+    started: dateField(fm.fields.get('started')),
+    finished: dateField(fm.fields.get('finished')),
+    effort: (fm.fields.get('effort') || '').trim(),
     milestone: fm.fields.get('milestone') || '',
     epic: fm.fields.get('epic') || '',
     tags: (fm.fields.get('tags') || '').split(',').map((t) => t.trim()).filter(Boolean),
@@ -298,6 +397,19 @@ function setTaskField(storage, task, key, value) {
 }
 
 /**
+ * Change a task's status, with the `started` and `finished` dates that go with it (see `statusDates`).
+ * @param {import('./storage/storage.js').Storage} storage
+ * @param {Task} task
+ * @param {Workflow} wf  The task's project workflow.
+ * @param {string} status
+ */
+function setTaskStatus(storage, task, wf, status) {
+  let text = setField(task.text, 'status', status);
+  if (status !== task.status) for (const [key, value] of statusDates(wf, task, status)) text = setField(text, key, value);
+  return saveTask(storage, task, text);
+}
+
+/**
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Task} task
  * @param {number} n
@@ -363,10 +475,10 @@ async function exists(storage, path) {
  * Create a task and link it from the project README's `## Tasks` section.
  * @param {import('./storage/storage.js').Storage} storage
  * @param {import('./projects.js').Project} project
- * @param {{title: string, singleFile?: boolean, status?: string, priority?: string, due?: string, estimate?: string, milestone?: string, epic?: string, tags?: string[], description?: string}} input
+ * @param {{title: string, singleFile?: boolean, status?: string, priority?: string, due?: string, effort?: string, milestone?: string, epic?: string, tags?: string[], description?: string}} input
  * @returns {Promise<Task>}
  */
-async function createTask(storage, project, { title, singleFile = false, status = '', priority = undefined, due = '', estimate = '', milestone = '', epic = '', tags = [], description = '' }) {
+async function createTask(storage, project, { title, singleFile = false, status = '', priority = undefined, due = '', effort = '', milestone = '', epic = '', tags = [], description = '' }) {
   status = status || (project.workflow || DEFAULT_WORKFLOW).initial;
   const base = slugify(title);
   let slug = base;
@@ -380,7 +492,10 @@ async function createTask(storage, project, { title, singleFile = false, status 
   if (priority) front.push(`priority: ${priority}`);
   if (due) front.push(`due: ${due}`);
   front.push(`created: ${today()}`);
-  if (estimate) front.push(`estimate: ${estimate}`);
+  const kind = statusKind(wf, status);
+  if (kind === 'active') front.push(`started: ${today()}`);
+  if (kind === 'closed') front.push(`finished: ${today()}`);
+  if (effort) front.push(`effort: ${effort}`);
   if (tags.length) front.push(`tags: ${tags.join(', ')}`);
   if (milestone) front.push(`milestone: ${milestone}`);
   if (epic) front.push(`epic: ${epic}`);
@@ -401,7 +516,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
 }
 
 Taski.tasks = {
-  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, priorityRank, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
+  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, DEFAULT_EFFORTS, SCALE, priorityRank, effortsFrom, effortPoints, milestoneRewards, statusDates, setTaskStatus, dateField, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
   RELATION_FIELDS, linkRelations, isBlocked, parseTask, loadTask, saveTask, setTaskField, setTaskCheck, compareTasks, taskComparator, today, exists, createTask,
 };
 })(window.Taski = window.Taski || {});

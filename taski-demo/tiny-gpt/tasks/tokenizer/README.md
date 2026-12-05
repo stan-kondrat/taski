@@ -5,6 +5,8 @@ priority: high
 due: 2026-11-07
 created: 2026-10-12
 tags: python, nlp
+effort: M
+started: 2026-10-14
 ---
 
 # Write a byte-pair encoding tokenizer

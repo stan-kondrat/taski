@@ -14,7 +14,7 @@ const { detectPythonServer, pythonStorage } = Taski.python;
 const { scopedStorage } = Taski.scoped;
 const { supported: pickedSupported, pickedStorage, chooseFolderFiles } = Taski.picked;
 const { ConflictError } = Taski.storage;
-const { createTask, linkRelations, loadTask, saveTask, setTaskCheck, setTaskField } = Taski.tasks;
+const { createTask, linkRelations, loadTask, saveTask, setTaskCheck, setTaskField, setTaskStatus, DEFAULT_WORKFLOW } = Taski.tasks;
 const { h, applyFolds, initSidebarResize, toggleFold } = Taski.dom;
 const hashLink = Taski.hashlink;
 const { NO_MILESTONE, fileHref, fileView, isOpen, milestoneProgress, overviewView, projectFromUrl, projectHref, projectView, setUrlProjects, taskHref, taskView, urlPrefix } = Taski.views;
@@ -726,7 +726,11 @@ function ctx() {
     },
     setField: async (task, key, value) => {
       try {
-        await replaceTask(await setTaskField(/** @type {any} */ (storage), task, key, value));
+        // A status change also sets or clears the task's `started` and `finished` dates.
+        const wf = /** @type {any} */ (workspace)?.projects.find((/** @type {any} */ p) => p.tasks.some((/** @type {any} */ t) => t.path === task.path))?.workflow || DEFAULT_WORKFLOW;
+        await replaceTask(key === 'status' && value
+          ? await setTaskStatus(/** @type {any} */ (storage), task, wf, value)
+          : await setTaskField(/** @type {any} */ (storage), task, key, value));
       } catch (e) {
         showError(e);
       }
@@ -794,7 +798,7 @@ function ctx() {
     },
     moveStatus: async (project, from, to) => {
       try {
-        for (const t of project.tasks.filter((x) => x.status === from)) await setTaskField(/** @type {any} */ (storage), t, 'status', to);
+        for (const t of project.tasks.filter((x) => x.status === from)) await setTaskStatus(/** @type {any} */ (storage), t, project.workflow, to);
         notify(`Moved ${from} to ${to}`);
       } catch (e) {
         showError(e);
@@ -841,7 +845,8 @@ function showProject(path) {
   // Staying on the same project keeps its `scope` (own / all) from the address.
   const here = hashLink.parse(location.hash);
   const same = here.route === projectHref(path).slice(1).split('?')[0];
-  const target = projectHref(path, '', same && here.params.get('scope') === 'own' ? 'own' : '');
+  // Filters (label, milestone, epic) apply to the task list, so this opens the Tasks tab.
+  const target = projectHref(path, 'tasks', same && here.params.get('scope') === 'own' ? 'own' : '');
   if (hashLink.strip(location.hash) !== target) {
     location.hash = target;
     return;
@@ -916,7 +921,8 @@ async function route() {
     if (!project) return notFound(path);
     canonical(projectHref(path));
     const ui = uiFor(path);
-    ui.tab = tab === 'files' || tab === 'settings' || tab === 'about' ? tab : 'tasks';
+    // The project's start page is its overview; `tab=about` (older links) opens it too.
+    ui.tab = tab === 'tasks' || tab === 'files' || tab === 'settings' ? tab : 'overview';
     ui.scope = new URLSearchParams(hashQuery).get('scope') === 'own' ? 'own' : 'all';
     view = projectView(c, project, ui);
     document.title = `${project.title} · Taski`;

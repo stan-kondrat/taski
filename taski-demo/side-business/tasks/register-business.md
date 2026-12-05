@@ -5,6 +5,8 @@ priority: high
 due: 2026-10-28
 created: 2026-10-20
 tags: admin
+effort: S
+milestone: Paid launch
 ---
 
 # Register the business

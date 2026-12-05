@@ -5,6 +5,9 @@ priority: high
 due: 2026-11-02
 created: 2026-10-18
 tags: marketing, launch
+effort: M
+milestone: MVP
+started: 2026-10-22
 ---
 
 # Landing page with a waitlist

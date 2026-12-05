@@ -4,6 +4,9 @@ status: done
 priority: normal
 created: 2026-10-12
 tags: raspberry-pi
+effort: S
+started: 2026-10-12
+finished: 2026-10-13
 ---
 
 # Flash and label all nodes
