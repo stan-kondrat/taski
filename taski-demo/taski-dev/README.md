@@ -31,3 +31,7 @@ Taski's own roadmap, kept as Taski files. This project has its own task statuses
 
 - [Project instructions for agents](./AGENTS.md)
 - [Taski on GitHub](https://github.com/stan-kondrat/taski)
+
+## Goal log
+
+- 2026-11-10 check-in — on track for the MVP, docs left

@@ -69,6 +69,12 @@ with `write_file`, update them the same way. A date you set by hand is kept.
 A milestone's reward (what reaching it gives) goes in the project README's `## Milestones`
 section, one list item per milestone: `- MVP: waitlist open, first signups`.
 
+The project README's `## Goal log` records how the goal moved, oldest first, one dated line per change:
+`- 2026-12-05 confidence: 3 → 2 — why`, `- 2026-12-20 MVP due: 2026-12-14 → 2027-01-16 — why`, or a
+check-in `- 2026-12-05 check-in — note`. Prefer the MCP tools `set_goal` and `plan_milestone`, which
+change the field and write the line together; when you change `value`, `confidence`, `reward` or a
+milestone date with `write_file`, add the line yourself. Never rewrite or remove old lines.
+
 Without `statuses` a project uses `todo doing blocked done cancelled`. Use only the
 project's statuses in its tasks. New tasks start in the first status that is neither
 active nor closed. A task's `milestone` must be one of the project's `milestones`; to

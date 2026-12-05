@@ -169,6 +169,19 @@
       eq(workflowFrom(new Map([['efforts', 'S=2, L=13']])).efforts.map((e) => e.points), [2, 13]);
     });
 
+    test('goalLog reads and writes the ## Goal log list', () => {
+      const { goalLog, goalLogLine } = Taski.tasks;
+      const text = '# P\n\n## Goal log\n\n- 2026-11-01 confidence: 3 → 2 — payment provider unclear\n- 2026-11-20 MVP due: 2026-12-01 -> 2026-12-14\n- 2026-12-01 check-in — on track\n- someday: not a date\n';
+      eq(goalLog(text), [
+        { date: '2026-11-01', field: 'confidence', from: '3', to: '2', note: 'payment provider unclear' },
+        { date: '2026-11-20', field: 'MVP due', from: '2026-12-01', to: '2026-12-14', note: '' },
+        { date: '2026-12-01', field: 'check-in', from: '', to: '', note: 'on track' },
+      ]);
+      eq(goalLogLine({ date: '2026-12-05', field: 'reward', from: '', to: '20 users', note: 'first — real' }), '- 2026-12-05 reward: none → 20 users — first - real');
+      eq(goalLogLine({ date: '2026-12-05', field: 'check-in', note: 'fine' }), '- 2026-12-05 check-in — fine');
+      eq(goalLog(`## Goal log\n\n${goalLogLine({ date: '2026-12-05', field: 'value', from: '3', to: '4' })}\n`)[0].to, '4');
+    });
+
     test('milestoneRewards reads the ## Milestones list', () => {
       const { milestoneRewards } = Taski.tasks;
       const text = '---\ntype: project\n---\n# P\n\n## Milestones\n\n- **MVP**: waitlist open\n- Beta — first payment\n- 1.0\n\n## Tasks\n\n- Later: not a milestone\n';
@@ -182,6 +195,7 @@
       const p = {
         path: 'p', status: readme.status || 'active', workflow: workflowFrom(fields), milestones: milestonesFrom(fields),
         value: Number(readme.value) || 0, confidence: Number(readme.confidence) || 0, reward: readme.reward || '',
+        goalLog: Taski.tasks.goalLog(`# P\n\n## Goal log\n\n${readme.log || ''}\n`),
         tasks: Object.entries(tasks).map(([slug, front]) => parseTask(`p/tasks/${slug}.md`, `---\n${front}\n---\n# ${slug}\n`, '')),
       };
       linkRelations([p]);
@@ -246,7 +260,7 @@
       }, { value: '5' });
       const s = projectSignals(p, TODAY);
       const found = projectInsights(p, s, TODAY, 10);
-      eq(found.map((i) => i.id), ['progress-starvation', 'large-without-steps', 'reward-unclear']);
+      eq(found.map((i) => i.id), ['progress-starvation', 'large-without-steps', 'reward-unclear', 'goal-check-in']);
       eq(found[0].title, 'No progress for 20 days');
       eq(found[0].suggestion, 'Finish one small task with a visible result: "small".');
       eq(found[1].tasks, ['p/tasks/big.md']);
@@ -284,6 +298,82 @@
       });
       const ranked = rankTasks(p, projectSignals(p, TODAY), TODAY);
       eq(ranked.map((r) => [r.task.slug, r.reasons]), [['small', ['small, visible result']], ['big', ['large, no steps yet']]]);
+    });
+
+    test('motivation: traction, streak, wins and slowing in points', () => {
+      const { projectSignals } = Taski.motivation;
+      const p = mkProject({
+        a: 'status: done\neffort: S\nfinished: 2026-12-04',
+        b: 'status: done\neffort: S\nfinished: 2026-11-27',
+        c: 'status: done\neffort: L\nfinished: 2026-11-20',
+        d: 'status: todo\ncreated: 2026-12-01',
+      });
+      const s = projectSignals(p, TODAY);
+      eq(s.traction, { recent: 2, previous: 5, trend: 'down' }); // a+b in 14 days, c the 14 before
+      eq([s.streak, s.wins.map((t) => t.slug)], [3, ['a']]);
+      const slow = mkProject({
+        a: 'status: done\neffort: S\nfinished: 2026-11-25',
+        b: 'status: done\neffort: L\nfinished: 2026-10-20',
+        c: 'status: done\neffort: L\nfinished: 2026-10-15',
+        d: 'status: todo\ncreated: 2026-12-01',
+      });
+      eq([projectSignals(slow, TODAY).health, projectSignals(slow, TODAY).healthReason], ['slowing', '1 points in 30 days, 10 the 30 before']);
+    });
+
+    test('motivation: goal gradient and value as a multiplier', () => {
+      const { projectSignals, rankTasks } = Taski.motivation;
+      const mk = (done, value) => mkProject({
+        ...Object.fromEntries(Array.from({ length: done }, (_, i) => [`d${i}`, 'status: done\nmilestone: MVP\nfinished: 2026-12-01'])),
+        t: 'status: todo\nmilestone: MVP\ncreated: 2026-12-01',
+      }, { milestones: 'MVP', value });
+      const score = (p) => rankTasks(p, projectSignals(p, TODAY), TODAY)[0].score;
+      eq([score(mk(0)), score(mk(1)), score(mk(3))], [15, 25, 30]); // 5 + 20 × (0.5 + 0 | ½ | ¾)
+      eq([score(mk(1, '1')), score(mk(1, '3')), score(mk(1, '5'))], [20, 25, 30]); // × 0.8, × 1, × 1.2
+      const top = rankTasks(mk(1, '5'), projectSignals(mk(1, '5'), TODAY), TODAY)[0];
+      eq(top.reasons, ['moves MVP (1 of 2)', 'high-value project']);
+    });
+
+    test('motivation: fix options, scope and slipping dates', () => {
+      const { projectSignals, projectInsights } = Taski.motivation;
+      // 0.5 points a day; 11 points left by Dec 15 (10 days): 5 can be made, 6 must go.
+      const p = mkProject({
+        a: 'status: done\neffort: L\nfinished: 2026-11-20',
+        b: 'status: done\neffort: L\nfinished: 2026-11-25',
+        c: 'status: done\neffort: M\nfinished: 2026-12-01',
+        d: 'status: done\neffort: S\nfinished: 2026-12-02',
+        hi: 'status: todo\npriority: high\neffort: L\nmilestone: MVP\ncreated: 2026-12-01',
+        lo: 'status: todo\npriority: low\neffort: M\nmilestone: MVP\ncreated: 2026-12-01',
+        lo2: 'status: todo\npriority: low\neffort: L\nmilestone: MVP\ncreated: 2026-12-02',
+        go: 'status: doing\npriority: low\neffort: S\nmilestone: MVP\ncreated: 2026-11-01',
+      }, { milestones: 'MVP (2026-12-15)', log: '- 2026-11-01 MVP due: 2026-11-20 → 2026-12-01\n- 2026-11-25 MVP due: 2026-12-01 → 2026-12-15' });
+      const s = projectSignals(p, TODAY);
+      const mvp = s.milestones[0];
+      eq([mvp.state, mvp.pointsLeft, mvp.fit], ['late', 14, 0.36]);
+      eq(mvp.fix, { moveTo: '2027-01-02', cutPoints: 9, cutTasks: ['p/tasks/lo2.md', 'p/tasks/lo.md', 'p/tasks/hi.md'] });
+      eq([mvp.added, mvp.doneRecently, mvp.slips], [13, 0, 2]);
+      const ids = projectInsights(p, s, TODAY, 100).map((i) => i.id);
+      eq(ids, ['milestone-late', 'date-slipping', 'scope-growing', 'large-without-steps']);
+    });
+
+    test('motivation: TMT factors, lever and goal review', () => {
+      const { projectSignals, goalReview } = Taski.motivation;
+      const p = mkProject({
+        a: 'status: done\neffort: M\nfinished: 2026-12-01',
+        t: 'status: todo\nmilestone: MVP\ncreated: 2026-12-01',
+      }, { milestones: 'MVP (2026-12-25)', value: '5', confidence: '2', reward: 'a launch' });
+      const s = projectSignals(p, TODAY);
+      // pace 3/28; 3 left -> 28 days -> Jan 2 (D = 28); needed 3/20 -> fit 0.71
+      eq(s.motivation, { score: 18, expectancy: 0.28, evidence: 0.71, value: 1, delay: 28, gamma: 0.02, focus: 1, lever: 'expectancy' });
+      const g = goalReview(p, s, TODAY);
+      eq([g.checkInDue, g.reasons], [true, ['milestone-late', 'low-confidence', 'goal-check-in']]);
+      const calm = mkProject({ a: 'status: done\nfinished: 2026-12-01', t: 'status: todo\ncreated: 2026-12-01' }, { log: '- 2026-12-01 check-in' });
+      eq(goalReview(calm, projectSignals(calm, TODAY), TODAY), { checkInDue: false, reasons: [], log: [{ date: '2026-12-01', field: 'check-in', from: '', to: '', note: '' }] });
+      eq(projectSignals(calm, TODAY).motivation.lever, 'delay'); // no milestone ahead: D = 60
+      // a check-in quiets the questions for 7 days, whatever the reasons; they still show
+      const unsure = (log) => mkProject({ a: 'status: done\nfinished: 2026-12-01', t: 'status: todo\ncreated: 2026-12-01' }, { confidence: '2', log });
+      const due = (log) => { const p = unsure(log); const g = goalReview(p, projectSignals(p, TODAY), TODAY); return [g.checkInDue, g.reasons]; };
+      eq(due('- 2026-12-02 check-in — keep as is'), [false, ['low-confidence']]);
+      eq(due('- 2026-11-27 check-in — keep as is'), [true, ['low-confidence']]);
     });
 
     test('motivation: analyze the demo workspace', async () => {

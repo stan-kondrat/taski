@@ -6,7 +6,7 @@
 
 const { h } = Taski.dom;
 const { escapeHtml } = Taski.markdown;
-const { daysBetween, addDays } = Taski.motivation;
+const { daysBetween, addDays, GAMMA, LEVER_HINTS } = Taski.motivation;
 
 /** Words for each health; `inactive` shows nothing (the project status says it). */
 const HEALTH_LABELS = {
@@ -95,6 +95,50 @@ function summaryStrip(s) {
     h('div.goal-foot', null,
       s.reward ? h('span.reward', null, h('span.label', null, 'Reward '), s.reward) : h('span.muted', null, 'No reward written yet (Settings › Goal).'),
       h('span.bars-wrap', null, weekBars(s.weeks), h('span.muted.small', null, 'finished per week'))));
+}
+
+/** Names of the motivation factors, and the words for a trend. */
+const LEVER_LABELS = { expectancy: 'Expectancy', value: 'Value', delay: 'Delay', focus: 'Focus' };
+const TREND_LABELS = { up: '↑ up', flat: '→ steady', down: '↓ down', none: 'no work yet' };
+
+/**
+ * The goal panel: motivation M = (E × V) / (1 + Γ × D) with each factor as a bar and the weakest one marked as the
+ * lever, traction and streak, whether a goal check-in is due (and why), and the latest goal log entries.
+ * `checkIn` is the check-in form (views.js draws it, since it writes), or null when the workspace is read-only.
+ * @param {import('../motivation.js').Signals} s
+ * @param {import('../motivation.js').GoalReview} goal
+ * @param {{checkIn: HTMLElement | null, reasonTitles: Map<string, string>}} opts
+ */
+function goalPanel(s, goal, { checkIn, reasonTitles }) {
+  const m = s.motivation;
+  const next = s.nextMilestone;
+  const bar = (/** @type {keyof typeof LEVER_LABELS} */ key, /** @type {number} */ level, /** @type {string} */ value, /** @type {string} */ note) =>
+    h(`div.factor${m && m.lever === key ? '.lever' : ''}`, { title: m && m.lever === key ? 'The weakest factor: the lever to pull' : null },
+      h('span.label', null, LEVER_LABELS[key]),
+      h('span.meter', null, h('span.fill', { style: `width:${Math.round(Math.max(0, Math.min(1, level)) * 100)}%` })),
+      h('span.value', null, value), h('span.muted.small', null, note));
+  const factors = m ? h('div.factors', null,
+    bar('expectancy', m.expectancy, `E ${m.expectancy}`, `confidence ${s.confidence || '3 (not set)'} of 5${m.evidence < 1 ? `, × ${m.evidence} for the pace` : ''}`),
+    bar('value', m.value, `V ${m.value}`, `value ${s.value || '3 (not set)'} of 5${s.reward ? ', reward written' : ''}`),
+    bar('delay', 1 / (1 + GAMMA * m.delay), `D ${m.delay}`, next ? `days until ${next.name} lands` : 'days: no milestone ahead'),
+    bar('focus', m.focus, `F ${m.focus}`, plural(s.active, 'task') + ' in progress')) : null;
+  const t = s.traction;
+  return h('section.goal-panel', null,
+    h('div.goal-panel-head', null,
+      h('h3', null, 'Goal'),
+      m ? h('span.motivation', { title: 'M = (E × V) / (1 + Γ × D), Temporal Motivation Theory; 0 to 100' }, h('span.label', null, 'Motivation '), h('strong', null, String(m.score))) : null,
+      h('span.muted.small', null, `Traction ${TREND_LABELS[t.trend]}: ${t.recent} points in 14 days, ${t.previous} before`),
+      s.streak ? h('span.streak', { title: 'Weeks in a row with a task finished' }, `${plural(s.streak, 'week')} in a row`) : null),
+    m ? h('div.goal-panel-body', null, factors,
+      h('p.lever-hint', null, h('span.label', null, `Lever: ${LEVER_LABELS[m.lever].toLowerCase()}. `), LEVER_HINTS[m.lever])) : null,
+    h('div.check-in', null,
+      goal.checkInDue
+        ? h('p.small', null, h('strong', null, 'Check in on the goal: '), goal.reasons.map((r) => reasonTitles.get(r) || r).join('; '), '.')
+        : h('p.muted.small', null, s.lastCheckIn ? `Last check-in ${shortDate(s.lastCheckIn)}. Nothing asks for one now.` : 'Nothing asks for a check-in now.'),
+      checkIn),
+    goal.log.length ? h('details.goal-log', null, h('summary.small', null, `Goal log (${goal.log.length < 10 ? goal.log.length : 'latest 10'})`),
+      h('ul', null, goal.log.map((e) => h('li.small', null, h('span.muted', null, `${shortDate(e.date)} `),
+        e.field === 'check-in' ? 'check-in' : `${e.field}: ${e.from} → ${e.to}`, e.note ? h('span.muted', null, ` — ${e.note}`) : null)))) : null);
 }
 
 /**
@@ -240,5 +284,5 @@ function burnupChart(f, today) {
       h('p', null, summary)));
 }
 
-Taski.goals = { HEALTH_LABELS, healthBadge, dots, weekBars, summaryStrip, insightCards, nextUpList, questCard, burnupChart, plural };
+Taski.goals = { goalPanel, HEALTH_LABELS, healthBadge, dots, weekBars, summaryStrip, insightCards, nextUpList, questCard, burnupChart, plural };
 })(window.Taski = window.Taski || {});

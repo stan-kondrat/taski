@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import hmac
 import http.client
@@ -153,7 +154,7 @@ class McpTest(unittest.TestCase):
             self.assertEqual(set(hints) - {"title"}, {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"})
             if hints["readOnlyHint"]:
                 self.assertFalse(hints["destructiveHint"], tool["name"])
-        for name in ("list_projects", "get_project", "list_tasks", "list_files", "read_file"):
+        for name in ("list_projects", "get_project", "list_tasks", "whats_next", "review_project", "goal_review", "list_files", "read_file"):
             self.assertTrue(by_name[name]["annotations"]["readOnlyHint"], name)
         for name in ("write_file", "move_file", "delete_file"):
             self.assertTrue(by_name[name]["annotations"]["destructiveHint"], name)
@@ -190,6 +191,139 @@ class McpTest(unittest.TestCase):
             os.makedirs(os.path.dirname(os.path.join(base, rel)), exist_ok=True)
             with open(os.path.join(base, rel), "w") as f:
                 f.write(text)
+
+    def momo(self):
+        """Project 'momo' for the engine tools: as of 2026-12-05, MVP is late and two tasks were done lately."""
+        base = os.path.join(self.root, "momo")
+        files = {
+            "README.md": "---\ntype: project\nvalue: 4\nmilestones: MVP (2026-12-14), Beta\n---\n# Momo\n\n"
+                         "## Milestones\n\n- MVP: waitlist open\n",
+            "tasks/a.md": "---\nstatus: done\neffort: M\nmilestone: MVP\ncreated: 2026-11-20\nfinished: 2026-12-01\n---\n# A\n",
+            "tasks/b.md": "---\nstatus: done\neffort: S\nmilestone: MVP\nfinished: 2026-11-28\n---\n# B\n",
+            "tasks/c.md": "---\nstatus: todo\npriority: high\neffort: L\nmilestone: MVP\ncreated: 2026-11-20\n---\n# C\n",
+            "tasks/d.md": "---\nstatus: doing\neffort: S\nmilestone: MVP\nstarted: 2026-11-01\n---\n# D\n",
+            "tasks/e.md": "---\nstatus: todo\nblocked-by: c\n---\n# E\n",
+            "tasks/f.md": "---\nstatus: cancelled\nmilestone: MVP\nfinished: 2026-12-02\n---\n# F\n",
+        }
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(base, rel)), exist_ok=True)
+            with open(os.path.join(base, rel), "w") as f:
+                f.write(text)
+        self.addCleanup(shutil.rmtree, base, True)
+        return base
+
+    def test_insight_tools(self):
+        """The motivation engine over MCP: the same rules as taski_src/motivation.js, as of a given day."""
+        self.momo()
+        mcp = self.scoped("momo")
+        err, p = self.call(mcp, "review_project", project="momo", today="2026-12-05")
+        self.assertFalse(err, p)
+        self.assertEqual((p["health"], p["health_reason"]), ("moving", "1 finished this week"))
+        self.assertEqual((p["counts"]["open"], p["counts"]["ready"], p["counts"]["blocked"]), (3, 2, 1))
+        self.assertEqual((p["pace_per_week"], p["traction"]), (1.0, {"recent": 4, "previous": 0, "trend": "up"}))
+        mvp = p["milestones"][0]
+        # the cancelled task is left out; 10 points, 4 done
+        self.assertEqual((mvp["total"], mvp["done"], mvp["points"], mvp["points_done"], mvp["reward"]), (4, 2, 10, 4, "waitlist open"))
+        self.assertEqual((mvp["state"], mvp["fit"]), ("late", 0.21))
+        # 6 points left, 9 days at 1/7 a day makes 1.3: move 5 out (C, the only open task not started), or move the date
+        self.assertEqual(mvp["fix"], {"move_to": "2027-01-16", "cut_points": 5, "cut_tasks": ["momo/tasks/c.md"]})
+        self.assertEqual([b["points"] for b in mvp["burnup"]], [1, 4])
+        self.assertEqual(p["milestones"][1]["state"], "empty")
+        self.assertEqual([i["id"] for i in p["insights"]],
+                         ["milestone-late", "large-without-steps", "stuck-in-progress", "reward-unclear", "goal-check-in"])
+        self.assertEqual(p["insights"][0]["suggestion"], "Move 5 points out (1 task), or move the date to 2027-01-16.")
+        # C: high 40 + MVP 20 × (0.5 + 0.4) + due in 9 days 10 + unblocks 8 + large, no steps -8 = 68, × 1.1 (value 4)
+        self.assertEqual([(t["title"], t["score"]) for t in p["next"]], [("C", 75), ("D", 50)])
+        self.assertEqual(p["next"][0]["reasons"], ["high priority", "moves MVP (2 of 4)", "MVP due in 9 days"])
+        self.assertEqual([t["title"] for t in p["stuck"]], ["D"])
+        err, w = self.call(mcp, "whats_next", today="2026-12-05", limit=1)
+        self.assertFalse(err, w)
+        self.assertEqual([(t["project"], t["title"], t["score"]) for t in w["next"]], [("momo", "C", 75)])
+        self.assertEqual((w["projects"][0]["health"], w["totals"]["points7"]), ("moving", 3))
+        err, g = self.call(mcp, "goal_review", today="2026-12-05")
+        self.assertFalse(err, g)
+        row = g["projects"][0]
+        self.assertEqual((row["value"], row["confidence"], row["streak_weeks"], [t["title"] for t in row["wins"]]), (4, None, 2, ["A"]))
+        self.assertEqual(row["motivation"]["lever"], "expectancy")
+        self.assertTrue(row["motivation"]["lever_hint"])
+        self.assertEqual((row["check_in_due"], row["check_in_reasons"]), (True, ["milestone-late", "reward-unclear", "goal-check-in"]))
+        self.assertNotIn("burnup", row["next_milestone"])
+        # later with nothing done: the milestone goes overdue, then the project looks abandoned
+        self.assertEqual(self.call(mcp, "review_project", project="momo", today="2026-12-20")[1]["health"], "overdue-milestone")
+        later = self.call(mcp, "review_project", project="momo", today="2027-02-01")[1]
+        self.assertEqual(later["health"], "abandoned")
+        # D: no priority 5, MVP 18, MVP overdue 15, in progress 12, small win 12 = 62, × 1.1
+        self.assertEqual([(t["title"], t["score"]) for t in later["next"]], [("C", 80), ("D", 68)])
+        for args in ({"today": "soon"}, {"today": "2026-02-30"}, {"limit": 0}, {"limit": "5"}):
+            self.assertTrue(self.call(mcp, "whats_next", **args)[0], args)
+        self.assertTrue(self.call(mcp, "review_project", project="nope")[0])
+
+    def test_action_tools(self):
+        base = self.momo()
+        mcp = self.scoped("momo")
+        readme = os.path.join(base, "README.md")
+        today = TODAY
+        # set_goal: a dry run writes nothing; a change is set and logged; an unchanged value is a confirmed check-in
+        before = self.slurp(readme)
+        err, r = self.call(mcp, "set_goal", project="momo", confidence=2, note="unsure about pricing", dry_run=True)
+        self.assertFalse(err, r)
+        self.assertEqual((r["dry_run"], r["changes"]), (True, ["confidence: none → 2"]))
+        self.assertEqual(self.slurp(readme), before)
+        err, r = self.call(mcp, "set_goal", project="momo", confidence=2, reward="Launch party", note="unsure about pricing")
+        self.assertFalse(err, r)
+        text = self.slurp(readme)
+        self.assertIn("confidence: 2\n", text)
+        self.assertIn("reward: Launch party\n", text)
+        self.assertIn("## Goal log\n\n- %s confidence: none → 2 — unsure about pricing\n- %s reward: none → Launch party "
+                      "— unsure about pricing\n" % (today, today), text)
+        err, r = self.call(mcp, "set_goal", project="momo", value=4)
+        self.assertEqual(r["changes"], ["check-in: confirmed value 4"])
+        for bad in ({"value": 6}, {"confidence": "3"}, {"reward": "a\nb"}, {}):
+            self.assertTrue(self.call(mcp, "set_goal", project="momo", **bad)[0], bad)
+        g = self.call(mcp, "goal_review", project="momo", today=today)[1]["projects"][0]
+        self.assertEqual(g["last_check_in"], today)
+        self.assertFalse(g["check_in_due"], "a check-in quiets the questions for a week")
+        self.assertIn("goal-check-in", self.call(mcp, "goal_review", project="momo", today="2027-03-01")[1]["projects"][0]["check_in_reasons"])
+        later = self.call(mcp, "goal_review", project="momo", today=(datetime.date.fromisoformat(today) + datetime.timedelta(days=8)).isoformat())[1]
+        self.assertTrue(later["projects"][0]["check_in_due"] or not later["projects"][0]["check_in_reasons"], "after a week the reasons count again")
+        self.assertEqual(g["goal_log"][0]["note"], "confirmed value 4")
+        # plan_milestone: a new date (logged as a slip when later) and tasks moved out
+        err, r = self.call(mcp, "plan_milestone", project="momo", milestone="MVP", due="2027-01-16", move_tasks=["c"],
+                           to_milestone="Beta", note="fit the pace")
+        self.assertFalse(err, r)
+        text = self.slurp(readme)
+        self.assertIn("milestones: MVP (2027-01-16), Beta\n", text)
+        self.assertIn("- %s MVP due: 2026-12-14 → 2027-01-16 — fit the pace\n" % today, text)
+        self.assertIn("milestone: Beta\n", self.slurp(os.path.join(base, "tasks", "c.md")))
+        for bad in ({"milestone": "Nope", "due": "2027-01-01"}, {"milestone": "MVP", "due": "soon"},
+                    {"milestone": "MVP", "move_tasks": ["e"]}, {"milestone": "MVP"}):
+            self.assertTrue(self.call(mcp, "plan_milestone", project="momo", **bad)[0], bad)
+        # split_task: steps after the last checklist item, or at the end
+        path = os.path.join(base, "tasks", "c.md")
+        err, r = self.call(mcp, "split_task", path="momo/tasks/c.md", steps=["Sketch", "Build  it"], dry_run=True)
+        self.assertEqual(r["changes"], ["add step: - [ ] Sketch", "add step: - [ ] Build it"])
+        self.assertNotIn("- [ ]", self.slurp(path))
+        err, r = self.call(mcp, "split_task", path="momo/tasks/c.md", steps=["Sketch", "Build  it"])
+        self.assertFalse(err, r)
+        self.assertTrue(self.slurp(path).endswith("# C\n\n- [ ] Sketch\n- [ ] Build it\n"))
+        self.call(mcp, "split_task", path="momo/tasks/c.md", steps=["Ship"])
+        self.assertTrue(self.slurp(path).endswith("- [ ] Build it\n- [ ] Ship\n"))
+        self.assertTrue(self.call(mcp, "split_task", path="momo/tasks/c.md", steps=[])[0])
+        # update_task dry run: the change, nothing written
+        before = self.slurp(path)
+        err, r = self.call(mcp, "update_task", path="momo/tasks/c.md", fields={"status": "doing"}, dry_run=True)
+        self.assertEqual((r["dry_run"], r["fields"]["status"], r["fields"]["started"]), (True, "doing", today))
+        self.assertEqual(self.slurp(path), before)
+
+    def test_tool_layers(self):
+        names = lambda mcp: [t["name"] for t in self.rpc(mcp, "tools/list")["result"]["tools"]]
+        coach = server.McpServer(server.Workspace(self.root), server.tool_layers("insight"))
+        self.assertEqual(names(coach), ["whats_next", "review_project", "goal_review"])
+        self.assertEqual(self.rpc(coach, "tools/call", {"name": "read_file", "arguments": {"path": "README.md"}})["error"]["code"], -32602)
+        self.assertEqual(len(names(self.scoped())), 17)
+        with self.assertRaises(ValueError):
+            server.tool_layers("insight, magic")
+        self.assertIsNone(server.tool_layers(""))
 
     def test_dates_effort_and_goal(self):
         self.plan()

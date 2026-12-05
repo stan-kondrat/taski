@@ -760,9 +760,9 @@ function ctx() {
         showError(e);
       }
     },
-    setProjectFields: async (project, fields) => {
+    setProjectFields: async (project, fields, opts) => {
       try {
-        await setProjectFields(/** @type {any} */ (storage), project, fields);
+        await setProjectFields(/** @type {any} */ (storage), project, fields, opts);
         notify('Saved');
         await refresh();
       } catch (e) {

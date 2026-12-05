@@ -143,6 +143,46 @@ function milestoneRewards(text) {
 }
 
 /**
+ * One line of a project's goal history (the README's `## Goal log` list, oldest first):
+ * `- 2026-12-05 confidence: 3 → 2 — payment provider unclear`, `- 2026-12-20 MVP due: 2026-12-14 → 2027-01-16`,
+ * or a plain check-in `- 2026-12-05 check-in — still on track`.
+ * @typedef {Object} GoalLogEntry
+ * @property {string} date   `YYYY-MM-DD`
+ * @property {string} field  `value`, `confidence`, `reward`, `<milestone> due`, or `check-in`.
+ * @property {string} from   Old value (empty for a check-in; `none` when it was not set).
+ * @property {string} to
+ * @property {string} note
+ */
+
+/** @param {string} text  Project README. @returns {GoalLogEntry[]} */
+function goalLog(text) {
+  /** @type {GoalLogEntry[]} */
+  const out = [];
+  for (const item of sectionItems(text, 'Goal log')) {
+    const m = /^(\d{4}-\d{2}-\d{2})\s+(.+)$/.exec(item);
+    if (!m || !DATE_RE.test(m[1])) continue;
+    const dash = m[2].indexOf(' — ');
+    const head = dash < 0 ? m[2] : m[2].slice(0, dash);
+    const note = dash < 0 ? '' : m[2].slice(dash + 3).trim();
+    const colon = head.indexOf(':');
+    const change = colon < 0 ? null : /^(.*?)\s*(?:→|->)\s*(.*)$/.exec(head.slice(colon + 1).trim());
+    const field = (change ? head.slice(0, colon) : head).trim();
+    if (field) out.push({ date: m[1], field, from: change ? change[1].trim() : '', to: change ? change[2].trim() : '', note });
+  }
+  return out;
+}
+
+/**
+ * A goal log line, for appendToSection(readme, 'Goal log', line). Empty from/to are written as `none`.
+ * @param {{date: string, field: string, from?: string, to?: string, note?: string}} e
+ */
+function goalLogLine({ date, field, from = '', to = '', note = '' }) {
+  const clean = (/** @type {string} */ s) => s.replace(/\s+/g, ' ').replace(/ — /g, ' - ').trim();
+  const change = field === 'check-in' ? '' : `: ${clean(from) || 'none'} → ${clean(to) || 'none'}`;
+  return `- ${date} ${clean(field)}${change}${clean(note) ? ` — ${clean(note)}` : ''}`;
+}
+
+/**
  * Milestones from the project README's `milestones` field, in order. Each item
  * is a name, optionally followed by a due date in brackets: `MVP (2026-11-30), 1.0`.
  * @param {Map<string, string>} [fields]  Project README frontmatter.
@@ -516,7 +556,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
 }
 
 Taski.tasks = {
-  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, DEFAULT_EFFORTS, SCALE, priorityRank, effortsFrom, effortPoints, milestoneRewards, statusDates, setTaskStatus, dateField, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
+  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, DEFAULT_EFFORTS, SCALE, priorityRank, effortsFrom, effortPoints, milestoneRewards, goalLog, goalLogLine, statusDates, setTaskStatus, dateField, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
   RELATION_FIELDS, linkRelations, isBlocked, parseTask, loadTask, saveTask, setTaskField, setTaskCheck, compareTasks, taskComparator, today, exists, createTask,
 };
 })(window.Taski = window.Taski || {});

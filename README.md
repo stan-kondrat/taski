@@ -75,6 +75,12 @@ agent can read and edit the same workspace. The agent gets the same limits as th
 | `list_tasks` | Tasks with status, priority, effort and points, dates (`created`, `started`, `finished`, `due`), milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
 | `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, epic, tags and relations. |
 | `update_task` | Change `status`, `priority`, `effort`, `due`, `started`, `finished`, `milestone`, `epic`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
+| `whats_next` | The [motivation engine](#goals-and-momentum)'s ranking across projects: the best tasks to do next, each with its score and reasons, each project's momentum in one line, and totals for the week. |
+| `review_project` | Where one project stands: momentum and why, counts, traction, pace, points per week, each milestone's forecast (points left, projected date, pace needed, fit, and for a late one the fix: the date the pace makes or the tasks to move out), every insight, large and stuck tasks, and the ready tasks ranked with reasons. |
+| `goal_review` | How one project, or every active one, stands against its goal: value, confidence, reward, the motivation factors and the weakest one (the lever), traction, streak, this week's wins, the next milestone, whether a goal check-in is due and why, and the goal log. |
+| `set_goal` | Change `value`, `confidence` or `reward` with a `note`, logged in the README's `## Goal log`; unchanged values or a note alone log a check-in. |
+| `plan_milestone` | Move a milestone's date (logged; a later date counts as a slip) and/or move tasks out of it. |
+| `split_task` | Add checklist steps to a task, after its last checklist item. |
 | `list_files` | Files and folders of a folder, or the whole tree with `recursive`. Each file has `size`, `updated_at` (UTC), `revision` and, with `hash`, `sha256`; `since` lists only files updated at or after a time. See [Catching up](#catching-up). |
 | `read_file`, `write_file`, `make_folder`, `move_file`, `delete_file` | Plain file access for everything else. |
 
@@ -83,9 +89,15 @@ agent can read and edit the same workspace. The agent gets the same limits as th
 becomes active) and `finished` (when it is closed; removed when reopened), unless the call gives them. A refusal says
 what is allowed, so the agent can correct itself. `write_file` and `update_task` refuse to
 overwrite a file that changed since the agent read it (the `revision` from `read_file` or
-`list_tasks`). Every tool carries MCP annotations (read-only, destructive, idempotent) so
+`list_tasks`). `update_task`, `set_goal`, `plan_milestone` and `split_task` take `dry_run: true` to check a change and
+show it without writing. The `today` argument of the insight tools computes as of another day. Every tool carries MCP annotations (read-only, destructive, idempotent) so
 clients can skip approval prompts for the read-only ones, and results come as text and as
 structured content.
+
+Tools come in layers, so each agent can get only what its job needs: `records` (projects and tasks), `insight`
+(`whats_next`, `review_project`, `goal_review`; read-only), `actions` (`set_goal`, `plan_milestone`, `split_task`) and
+`files`. Start the server with `--tools insight,records` or connect to `/mcp?tools=insight`; without either, all
+layers are offered.
 
 ```bash
 # stdio: the agent starts the server itself
@@ -174,11 +186,35 @@ status changes) and shows, without any AI or server:
   week of finished tasks, and up to three **insights**, each with one thing to try.
 - **Milestones as quests**: what is left in tasks and in effort points, what reaching it unlocks (the
   `## Milestones` list in the project README), and a burn-up chart of points done against the line needed
-  to make its date, with where the current pace lands.
+  to make its date, with where the current pace lands. A late milestone comes with its fix: the date the pace
+  makes, or the tasks to move out (lowest priority first).
+- **Goal**: motivation after Temporal Motivation Theory, M = (E × V) / (1 + Γ × D): expectancy (confidence, checked
+  against the pace), value (and a written reward), delay (days until the next milestone lands) and Γ, which grows when
+  many tasks are in progress. The weakest factor is the **lever**, with what pulling it means. Also **traction**
+  (points this 14 days against the 14 before) and the streak of weeks with work done.
+- **Goal check-ins**: when a date keeps slipping, scope grows faster than it gets done, traction drops, a milestone
+  runs late, or the goal has not been looked at for 30 days, the Goal panel asks for a check-in (not again for 7 days
+  after one). Each change of value,
+  confidence, reward or a milestone date, and each check-in, is a dated line in the README's `## Goal log`:
+
+  ```markdown
+  ## Goal log
+
+  - 2026-11-20 MVP due: 2026-11-30 → 2026-12-14 — waiting on Stripe approval
+  - 2026-12-05 confidence: 3 → 2 — payment provider unclear
+  - 2026-12-12 check-in — confirmed value 4; first signups came in
+  ```
 
 Set a project's **value**, **confidence** and **reward** under Settings › Goal, and give tasks an **effort**
 (like story points; each project picks its sizes). Everything is optional: with none of it, Taski still
-works from the dates alone. The rules and weights are in `taski_src/motivation.js`.
+works from the dates alone. The rules and weights are in `taski_src/motivation.js`. The task score is goal first:
+priority, due date, the next milestone (its pull grows from 10 to 30 as it nears the finish), tasks it unblocks and
+small nudges, multiplied by 0.7 + 0.1 × the project's value.
+
+AI agents get the same results from the MCP tools `whats_next`, `review_project` and `goal_review`, and make changes
+with `set_goal`, `plan_milestone`, `split_task` and `update_task`. An agent explains the numbers and acts on an insight
+(splits a large task, asks for a check-in) instead of computing its own. `server.py` holds a Python twin of the engine;
+keep the two in step (the same rules, weights and wording).
 
 ## URL parameters
 

@@ -22,6 +22,10 @@
   must match it.
 - `server.py`: standard library only. It binds to 127.0.0.1, keeps every path inside
   the workspace root (symlinks included), writes atomically and refuses stale writes.
+- The motivation engine exists twice: `taski_src/motivation.js` for the app and its Python
+  twin in `server.py` for the MCP tools `whats_next`, `review_project` and `goal_review`. Change
+  both together (rules, weights, wording), so agents and the app always agree. Goal log lines are
+  written by `setProjectFields` (projects.js) and `set_goal`/`plan_milestone` (server.py) in the same format.
 - Storage adapters (`taski_src/storage/`) move raw text only. Task and project meaning
   lives in `markdown.js`, `tasks.js`, `projects.js` and `files.js`.
 - Edits to Markdown files must change only the lines they need. Never rewrite a whole

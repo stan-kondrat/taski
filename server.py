@@ -26,9 +26,11 @@ MCP (Model Context Protocol) for AI agents, over the same workspace:
 `--allow-host HOST` (repeatable) accepts that Host name on /mcp when the server is
 reached by a LAN IP or DNS name (the default accepts only loopback names).
 `--project NAME` (repeatable) limits MCP and the browser API to those top-level project
-folders; root files stay readable. Tools: list_projects, get_project, list_tasks,
-create_task, update_task, list_files, read_file, write_file, make_folder, move_file,
-delete_file.
+folders; root files stay readable. Tools, in layers (`--tools` or `/mcp?tools=` picks some):
+    records  list_projects, get_project, list_tasks, create_task, update_task
+    insight  whats_next, review_project, goal_review (the motivation engine, read-only)
+    actions  set_goal, plan_milestone, split_task (each takes dry_run)
+    files    list_files, read_file, write_file, make_folder, move_file, delete_file
 
 MCP Events (protocol 2026-07-28): events/list, events/subscribe, events/unsubscribe.
 Events: task.created, task.updated. They are sent when create_task or update_task changes a task, and also
@@ -60,6 +62,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import queue
 import random
@@ -389,6 +392,7 @@ def atomic_write(full, data):
 class Handler(SimpleHTTPRequestHandler):
     workspace = None  # type: Workspace
     mcp_workspace = None  # type: Workspace  # limited by --project
+    mcp_layers = None  # tool layers allowed by --tools; None: all
     mcp_hosts = ()  # extra Host names accepted on /mcp (--allow-host)
     server_version = "taski"
 
@@ -523,6 +527,13 @@ class Handler(SimpleHTTPRequestHandler):
         project = unquote(urlsplit(self.path).path[len("/mcp"):].strip("/"))
         return workspace.narrowed(project) if project else workspace
 
+    def mcp_tool_layers(self):
+        """The tool layers this request may use: `?tools=` narrows what the server was started with (`--tools`)."""
+        asked = tool_layers(parse_qs(urlsplit(self.path).query).get("tools", [""])[-1])
+        if self.mcp_layers is None:
+            return asked
+        return self.mcp_layers if asked is None else tuple(l for l in asked if l in self.mcp_layers)
+
     def mcp_post(self):
         try:
             workspace = self.mcp_endpoint_workspace()
@@ -532,7 +543,11 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(HTTPStatus.BAD_REQUEST, McpServer.error(None, -32700, "parse error"))
         except ApiError as e:
             return self.send(e.status, e.message)
-        reply = McpServer(workspace).handle(message)
+        try:
+            layers = self.mcp_tool_layers()
+        except ValueError as e:
+            return self.send(HTTPStatus.BAD_REQUEST, str(e))
+        reply = McpServer(workspace, layers).handle(message)
         if reply is None:
             return self.send(HTTPStatus.ACCEPTED)
         self.send_json(HTTPStatus.OK, reply)
@@ -544,6 +559,7 @@ class Handler(SimpleHTTPRequestHandler):
             if "text/event-stream" not in self.headers.get("Accept", ""):
                 raise ApiError(HTTPStatus.NOT_ACCEPTABLE, "GET opens an event stream: send Accept: text/event-stream")
             query = parse_qs(urlsplit(self.path).query)
+            query.pop("tools", None)  # tool layers do not filter events
             names = [n for value in query.pop("event", []) for n in value.split(",") if n]
             try:
                 events = check_event_names(names) if names else {e["name"] for e in MCP_EVENTS}
@@ -903,6 +919,566 @@ def valid_date(value):
         return False
 
 
+# ---- Motivation engine: the Python twin of taski_src/motivation.js ----
+# Pure functions of a project's files and a date: what to work on next (with reasons), how each project is
+# moving, how it stands against its goal (traction, goal fit, Temporal Motivation Theory factors), which rules
+# fire (insights) and when each milestone lands at the current pace. Keep the rules, weights and wording in
+# step with motivation.js, so agents and the app tell the same story.
+
+STAGNANT_DAYS = 14     # days without a finished task before a project counts as stagnating
+ABANDONED_DAYS = 30    # days without any activity before a project may be abandoned
+STUCK_DAYS = 14        # days a task may stay in progress before it counts as stuck
+PACE_DAYS = 28         # days of history the pace (points per day) is measured over
+TRACTION_DAYS = 14     # days in each half of the traction comparison
+MAX_ACTIVE = 3         # tasks in progress at once before "too much at once"
+WEEKS = 8              # weeks in the finished-per-week series
+STREAK_WEEKS = 52      # weeks looked back for the streak
+CHECK_IN_DAYS = 30     # days without a goal log entry before a project with a goal is due for a check-in
+CHECK_IN_QUIET_DAYS = 7  # days after a check-in during which no new check-in is due, whatever the reasons
+MAX_SLIPS = 2          # times a milestone date may move before it counts as slipping
+GAMMA = 0.02           # how much each day of delay weakens motivation
+NO_MILESTONE_DAYS = 60  # D when there is no next milestone
+WEIGHTS = {
+    "priorityTop": 40, "priorityNone": 5, "overdue": 25, "dueIn3": 18, "dueIn7": 10,
+    "nextMilestone": 20, "milestoneSoon": 10, "milestoneOverdue": 15, "unblocksEach": 8, "unblocksMax": 24,
+    "inProgress": 12, "valueBase": 0.7, "valueStep": 0.1, "smallWin": 12, "largeNoSteps": -8,
+}
+WAITING_RE = re.compile(r"block|wait|hold", re.I)  # open statuses that wait on something: not ready
+DROPPED_RE = re.compile(r"cancel|drop|won'?t|wont|reject|abandon|duplicate|obsolete", re.I)  # closed but not delivered
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LEVERS = ("expectancy", "value", "delay", "focus")
+# What pulling each lever means, for a coach (the same words as LEVER_HINTS in motivation.js).
+LEVER_HINTS = {
+    "expectancy": "Show the progress made and offer one small, sure win.",
+    "value": "Reconnect the work with its reward, or ask what would make it worth it.",
+    "delay": "Bring a reward closer: a nearer, smaller milestone.",
+    "focus": "One thing at a time: finish or park a task before starting another.",
+}
+
+
+def day_number(day):
+    return datetime.date.fromisoformat(day).toordinal()
+
+
+def days_between(start, end):
+    return day_number(end) - day_number(start)
+
+
+def add_days(day, n):
+    return datetime.date.fromordinal(day_number(day) + n).isoformat()
+
+
+def js_round(n):
+    """Math.round: halves go up."""
+    return int(math.floor(n + 0.5))
+
+
+def round1(n):
+    return math.floor(n * 10 + 0.5) / 10
+
+
+def round2(n):
+    return math.floor(n * 100 + 0.5) / 100
+
+
+def num(n):
+    """A number the way JavaScript prints it: 2, not 2.0."""
+    return str(int(n)) if float(n) == int(n) else repr(n)
+
+
+def plural(n, word):
+    return "%s %s%s" % (num(n), word, "" if n == 1 else "s")
+
+
+def goal_log(text):
+    """The README's `## Goal log`, oldest first: `- 2026-12-05 confidence: 3 → 2 — why` or `- 2026-12-05 check-in — note`."""
+    out = []
+    for item in section_items(text, "Goal log"):
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(.+)$", item)
+        if not m or not valid_date(m.group(1)):
+            continue
+        rest = m.group(2)
+        head, _, note = rest.partition(" — ")
+        colon = head.find(":")
+        change = re.match(r"^(.*?)\s*(?:→|->)\s*(.*)$", head[colon + 1:].strip()) if colon >= 0 else None
+        field = (head[:colon] if change else head).strip()
+        if field:
+            out.append({"date": m.group(1), "field": field, "from": change.group(1).strip() if change else "",
+                        "to": change.group(2).strip() if change else "", "note": note.strip()})
+    return out
+
+
+def goal_log_line(date, field, old="", new="", note=""):
+    """One goal log line (empty values are written as `none`)."""
+    def clean(s):
+        return re.sub(r"\s+", " ", s or "").replace(" — ", " - ").strip()
+    change = "" if field == "check-in" else ": %s → %s" % (clean(old) or "none", clean(new) or "none")
+    return "- %s %s%s%s" % (date, clean(field), change, " — %s" % clean(note) if clean(note) else "")
+
+
+def engine_project(name, model, readme_text, tasks):
+    """The project as the engine reads it. `tasks` are task summaries (see McpServer.task_summary) with relations linked."""
+    fields, _ = frontmatter(readme_text)
+    rewards = milestone_rewards(readme_text)
+    clean = []
+    for t in tasks:
+        t = dict(t)
+        for key in ("created", "started", "finished"):
+            t[key] = t[key].strip() if DATE_RE.match(t[key].strip()) else ""
+        clean.append(t)
+    status_order = {s: i for i, s in enumerate(model["statuses"])}
+    kind_order = {"active": 0, "open": 1, "closed": 2}
+
+    def priority_order(t):
+        rank = priority_rank(model, t["priority"])
+        return len(model["priorities"]) + 2 if rank == 0 else rank
+
+    # The app's board order, so "the first two tasks" read the same in both.
+    clean.sort(key=lambda t: (kind_order[t["kind"]] * 1000 + status_order.get(t["status"], 999), priority_order(t),
+                              t["due"] or "9999", t["title"].casefold()))
+    return {
+        "path": name,
+        "status": fields.get("status") or "active",
+        "value": scale(fields.get("value")) or 0,
+        "confidence": scale(fields.get("confidence")) or 0,
+        "reward": (fields.get("reward") or "").strip(),
+        "goal_log": goal_log(readme_text),
+        "model": model,
+        "milestones": [dict(m, reward=rewards.get(m["name"], "")) for m in model["milestones"]],
+        "tasks": clean,
+    }
+
+
+def priority_rank(model, priority):
+    if not priority:
+        return 0
+    return model["priorities"].index(priority) + 1 if priority in model["priorities"] else len(model["priorities"]) + 1
+
+
+def rank_or_none(p, t):
+    return priority_rank(p["model"], t["priority"]) or 999
+
+
+def is_delivered(t):
+    return t["kind"] == "closed" and not DROPPED_RE.search(t["status"])
+
+
+def is_ready(t):
+    return t["kind"] != "closed" and not t["blocked"] and not (t["kind"] == "open" and WAITING_RE.search(t["status"]))
+
+
+def points_of(p, t):
+    """A task's effort points, or the middle size when it has none, so unsized tasks still count."""
+    sizes = p["model"]["efforts"]
+    own = next((e["points"] for e in sizes if e["name"] == t["effort"]), 0)
+    if own:
+        return own
+    return sizes[(len(sizes) - 1) // 2]["points"] if sizes else 1
+
+
+def is_small(p, t):
+    sizes = p["model"]["efforts"]
+    return bool(t["effort"]) and len(sizes) > 1 and t["effort"] == sizes[0]["name"]
+
+
+def is_large_without_steps(p, t):
+    sizes = p["model"]["efforts"]
+    return bool(t["effort"]) and len(sizes) > 1 and t["effort"] == sizes[-1]["name"] and t["progress"]["total"] == 0
+
+
+def last_touched(t):
+    return max([d for d in (t["finished"], t["started"], t["created"]) if d] or [""])
+
+
+def milestone_forecast(p, m, today, pace):
+    """How a milestone is going, when it lands at the current pace (points per day), and how to make its date."""
+    tasks = [t for t in p["tasks"] if t["milestone"] == m["name"] and not (t["kind"] == "closed" and not is_delivered(t))]
+    done = [t for t in tasks if is_delivered(t)]
+    points = sum(points_of(p, t) for t in tasks)
+    points_done = sum(points_of(p, t) for t in done)
+    points_left = points - points_done
+    due = m.get("due") or ""
+    days_left = days_between(today, due) if due else 0
+    projected = add_days(today, math.ceil(points_left / pace)) if points_left > 0 and pace > 0 else ""
+    if not tasks:
+        state = "empty"
+    elif points_left == 0:
+        state = "done"
+    elif due and days_left < 0:
+        state = "overdue"
+    elif not pace:
+        state = "no-pace" if due else "no-date"
+    elif not due:
+        state = "no-date"
+    else:
+        state = "on-track" if projected <= due else "late"
+    pace_needed = points_left / max(days_left, 1) if due and points_left > 0 else 0
+    by_day = {}
+    for t in done:
+        if t["finished"]:
+            e = by_day.setdefault(t["finished"], [0, 0])
+            e[0] += points_of(p, t)
+            e[1] += 1
+    burnup, sum_p, sum_t = [], 0, 0
+    for day in sorted(by_day):
+        sum_p += by_day[day][0]
+        sum_t += by_day[day][1]
+        burnup.append({"day": day, "points": sum_p, "tasks": sum_t})
+
+    def recent(day):
+        return bool(day) and day <= today and days_between(day, today) < TRACTION_DAYS
+
+    fix = None
+    if state in ("late", "overdue"):
+        cut_points = math.ceil(points_left - pace * max(days_left, 0)) if state == "late" else 0
+        candidates = sorted((t for t in tasks if t["kind"] == "open"),
+                            key=lambda t: (-rank_or_none(p, t), -points_of(p, t), t["title"].casefold()))
+        cut_tasks, cut = [], 0
+        for t in candidates:
+            if cut >= cut_points:
+                break
+            cut_tasks.append(t["path"])
+            cut += points_of(p, t)
+        enough = cut >= cut_points
+        fix = {"move_to": projected, "cut_points": cut_points if enough else 0, "cut_tasks": cut_tasks if enough else []}
+    slips = sum(1 for e in p["goal_log"] if e["field"] == "%s due" % m["name"] and e["from"] and e["to"] and e["to"] > e["from"])
+    starts = sorted(d for t in tasks for d in (t["created"], t["finished"]) if d)
+    return {
+        "name": m["name"], "due": due, "reward": m.get("reward") or "",
+        "total": len(tasks), "done": len(done), "left": len(tasks) - len(done),
+        "points": points, "points_done": points_done, "points_left": points_left,
+        "pace": pace, "pace_needed": pace_needed, "fit": round2(pace / pace_needed) if pace_needed else None,
+        "projected": projected, "state": state,
+        "days_late": days_between(due, projected) if projected and due and projected > due else 0,
+        "added": sum(points_of(p, t) for t in tasks if recent(t["created"])),
+        "done_recently": sum(points_of(p, t) for t in done if recent(t["finished"])),
+        "slips": slips,
+        "reached": burnup[-1]["day"] if state == "done" and burnup else "",
+        "fix": fix,
+        "burnup": burnup, "start": starts[0] if starts else today,
+    }
+
+
+def project_signals(p, today):
+    """Everything the engine knows about one project on a given day."""
+    tasks = p["tasks"]
+    open_tasks = [t for t in tasks if t["kind"] != "closed"]
+    delivered = [t for t in tasks if is_delivered(t) and t["finished"] and t["finished"] <= today]
+
+    def ago(day):
+        return days_between(day, today)
+
+    def in_last(start, stop):
+        return [t for t in delivered if start <= ago(t["finished"]) < stop]
+
+    def points_in(items):
+        return sum(points_of(p, t) for t in items)
+
+    last_finished = max([t["finished"] for t in delivered] or [""])
+    last_activity = max([d for d in (last_touched(t) for t in tasks) if d and d <= today] or [""])
+    pace = points_in(in_last(0, PACE_DAYS)) / PACE_DAYS
+    weeks = []
+    for w in range(WEEKS - 1, -1, -1):
+        week = in_last(w * 7, w * 7 + 7)
+        weeks.append({"week": add_days(today, -(w * 7 + 6)), "tasks": len(week), "points": points_in(week)})
+    streak = 0
+    while streak < STREAK_WEEKS and in_last(streak * 7, streak * 7 + 7):
+        streak += 1
+    recent = points_in(in_last(0, TRACTION_DAYS))
+    previous = points_in(in_last(TRACTION_DAYS, TRACTION_DAYS * 2))
+    if not recent and not previous:
+        trend = "none"
+    elif not previous or recent >= previous * 1.25:
+        trend = "up"
+    elif recent <= previous * 0.75:
+        trend = "down"
+    else:
+        trend = "flat"
+    milestones = [milestone_forecast(p, m, today, pace) for m in p["milestones"]]
+    last_check_in = max([e["date"] for e in p["goal_log"] if e["date"] <= today] or [""])
+    s = {
+        "project": p["path"], "health": "steady", "health_reason": "",
+        "open": len(open_tasks),
+        "ready": sum(1 for t in open_tasks if is_ready(t)),
+        "active": sum(1 for t in open_tasks if t["kind"] == "active"),
+        "blocked": sum(1 for t in open_tasks if not is_ready(t) and t["kind"] != "active"),
+        "overdue": sum(1 for t in open_tasks if t["due"] and t["due"] < today),
+        "last_finished": last_finished,
+        "days_since_finished": ago(last_finished) if last_finished else None,
+        "days_since_activity": ago(last_activity) if last_activity else None,
+        "done7": len(in_last(0, 7)), "done30": len(in_last(0, 30)), "done_prev30": len(in_last(30, 60)),
+        "points30": points_in(in_last(0, 30)), "points_prev30": points_in(in_last(30, 60)),
+        "pace": pace,
+        "traction": {"recent": recent, "previous": previous, "trend": trend},
+        "streak": streak,
+        "wins": sorted(sorted(in_last(0, 7), key=lambda t: t["title"].casefold()), key=lambda t: t["finished"], reverse=True),
+        "weeks": weeks,
+        "large_without_steps": [t for t in open_tasks if is_large_without_steps(p, t)],
+        "stuck": [t for t in open_tasks if t["kind"] == "active" and t["started"] and ago(t["started"]) > STUCK_DAYS],
+        "milestones": milestones,
+        "next_milestone": next((f for f in milestones if f["state"] not in ("done", "empty")), None),
+        "value": p["value"], "confidence": p["confidence"], "reward": p["reward"],
+        "last_check_in": last_check_in,
+        "days_since_check_in": ago(last_check_in) if last_check_in else None,
+        "motivation": None,
+    }
+    s["health"], s["health_reason"] = health(p, s)
+    s["motivation"] = motivation(s, today)
+    return s
+
+
+def health(p, s):
+    """One word for how a project is doing; the first rule that matches wins."""
+    if p["status"] in ("paused", "archived"):
+        return "inactive", "project %s" % p["status"]
+    if not s["open"]:
+        return "finished", "no open tasks"
+    if s["days_since_activity"] is not None and s["days_since_activity"] >= ABANDONED_DAYS:
+        return "abandoned", "nothing created, started or finished for %s" % plural(s["days_since_activity"], "day")
+    late = next((f for f in s["milestones"] if f["state"] == "overdue"), None)
+    if late:
+        return "overdue-milestone", "%s was due %s, %s left" % (late["name"], late["due"], plural(late["left"], "task"))
+    quiet = s["days_since_activity"] if s["days_since_finished"] is None else s["days_since_finished"]
+    if quiet is not None and quiet >= STAGNANT_DAYS:
+        if s["last_finished"]:
+            return "stagnating", "no task finished for %s" % plural(quiet, "day")
+        return "stagnating", "no task finished yet, %s since the last change" % plural(quiet, "day")
+    if s["done_prev30"] >= 2 and s["points30"] * 2 < s["points_prev30"]:
+        return "slowing", "%s points in 30 days, %s the 30 before" % (num(s["points30"]), num(s["points_prev30"]))
+    if s["done7"]:
+        return "moving", "%d finished this week" % s["done7"]
+    if s["last_finished"]:
+        return "steady", "last finished %s ago" % plural(s["days_since_finished"], "day")
+    return "steady", "nothing finished yet"
+
+
+def motivation(s, today):
+    """M = (E × V) / (1 + Γ × D) for a live project (Temporal Motivation Theory), with its weakest factor."""
+    if s["health"] in ("inactive", "finished"):
+        return None
+    nxt = s["next_milestone"]
+    fit = nxt["fit"] if nxt else None
+    if fit is not None:
+        evidence = min(1, max(0.5, fit))
+    else:
+        evidence = 0.6 if s["health"] in ("stagnating", "abandoned") else 1
+    expectancy = round2(((s["confidence"] or 3) / 5) * evidence)
+    value = round2(min(1, (s["value"] or 3) / 5 + (0.1 if s["reward"] else 0)))
+    landing = (nxt["projected"] or nxt["due"]) if nxt else ""
+    delay = max(0, days_between(today, landing)) if landing else NO_MILESTONE_DAYS
+    scatter = max(0, s["active"] - 1) / MAX_ACTIVE
+    gamma = round2(GAMMA * (1 + scatter))
+    focus = round2(1 / (1 + scatter))
+    factors = {"expectancy": expectancy, "value": value, "delay": 1 / (1 + GAMMA * delay), "focus": focus}
+    lever = "expectancy"
+    for k in LEVERS[1:]:
+        if factors[k] < factors[lever]:
+            lever = k
+    return {"score": js_round(100 * expectancy * value / (1 + gamma * delay)), "expectancy": expectancy,
+            "evidence": round2(evidence), "value": value, "delay": delay, "gamma": gamma, "focus": focus, "lever": lever}
+
+
+def project_insights(p, s, today, limit=3):
+    """The rules, applied to one project's signals: at most `limit`, most severe first."""
+    if s["health"] in ("inactive", "finished"):
+        return []
+    out = []
+
+    def names(items):
+        return " and ".join('"%s"' % t["title"] for t in items[:2]) + (" and %d more" % (len(items) - 2) if len(items) > 2 else "")
+
+    def add(rule, severity, goal, title, detail, suggestion, tasks=()):
+        out.append({"id": rule, "severity": severity, "goal": goal, "title": title, "detail": detail,
+                    "suggestion": suggestion, "tasks": [t["path"] for t in tasks]})
+
+    ready = [t for t in p["tasks"] if is_ready(t)]
+    value = s["value"]
+    if s["health"] == "abandoned":
+        add("possibly-abandoned", 2, True, "Nothing happened for %d days" % s["days_since_activity"],
+            ("Value is %d of 5, and %d tasks are still open." % (value, s["open"])) if value
+            else "No value is set, and %d tasks are still open." % s["open"],
+            "Decide: pause the project, or pick one task for this week." if value
+            else "Decide: pause the project, or set its value and pick one task for this week.")
+    overdue = next((f for f in s["milestones"] if f["state"] == "overdue"), None)
+    if overdue:
+        add("milestone-overdue", 3, True, "%s is overdue" % overdue["name"],
+            "It was due %s; %d of %d tasks are left." % (overdue["due"], overdue["left"], overdue["total"]),
+            "Move the date to %s (where the current pace lands), or cut tasks from it to the next milestone." % overdue["fix"]["move_to"]
+            if overdue["fix"] and overdue["fix"]["move_to"]
+            else "Move the date to one you can keep, or cut tasks from it to the next milestone.")
+    late = next((f for f in s["milestones"] if f["state"] == "late"), None)
+    if late:
+        fix = late["fix"]
+        add("milestone-late", 2, True, "%s lands %d days late at this pace" % (late["name"], late["days_late"]),
+            "Projected %s, due %s: %s points left, %s done a week, %s needed." % (
+                late["projected"], late["due"], num(round1(late["points_left"])), num(round1(late["pace"] * 7)),
+                num(round1(late["pace_needed"] * 7))),
+            "Move %s out (%s), or move the date to %s." % (plural(fix["cut_points"], "point"), plural(len(fix["cut_tasks"]), "task"), fix["move_to"])
+            if fix["cut_tasks"] else "Finish its smallest tasks first, or move the date to %s." % fix["move_to"],
+            [t for t in p["tasks"] if t["path"] in fix["cut_tasks"]])
+    slipping = next((f for f in s["milestones"] if f["state"] != "done" and f["slips"] >= MAX_SLIPS), None)
+    if slipping:
+        add("date-slipping", 2, True, "%s's date moved %d times" % (slipping["name"], slipping["slips"]),
+            "It is due %s now; each move pushed it later." % (slipping["due"] or "with no date"),
+            "Cut scope to fit the date instead of moving it again.")
+    nxt = s["next_milestone"]
+    # Only when some of it is older than the window: a brand-new milestone is all "added".
+    if nxt and nxt["added"] >= 3 and nxt["added"] > nxt["done_recently"] and nxt["added"] < nxt["points"]:
+        add("scope-growing", 2, True, "%s grows faster than it gets done" % nxt["name"],
+            "%s points were added to it in %d days, %s finished." % (num(nxt["added"]), TRACTION_DAYS, num(nxt["done_recently"])),
+            "Put new tasks in a later milestone, or accept a later date.")
+    if s["health"] == "stagnating" and (not value or value >= 3):
+        win = smallest_win(p, ready, s)
+        days = s["days_since_finished"] if s["days_since_finished"] is not None else s["days_since_activity"]
+        add("progress-starvation", 3 if value >= 4 else 2, False, "No progress for %d days" % days,
+            "%s no task was finished%s." % ("Value is %d of 5, but" % value if value else "Still",
+                                            " since %s" % s["last_finished"] if s["last_finished"] else " yet"),
+            'Finish one small task with a visible result: "%s".' % win["title"] if win
+            else "Pick or write one task you can finish today.", [win] if win else [])
+    tr = s["traction"]
+    if tr["trend"] == "down" and tr["previous"] >= 3 and s["health"] not in ("stagnating", "abandoned"):
+        add("losing-traction", 2, False, "Losing traction",
+            "%s points finished in %d days, %s the %d before." % (num(tr["recent"]), TRACTION_DAYS, num(tr["previous"]), TRACTION_DAYS),
+            "Look at what got in the way, and finish one small task to get going again.")
+    large = s["large_without_steps"]
+    if large:
+        add("large-without-steps", 2, False, "%s with no next step" % plural(len(large), "large task"),
+            "%s %s the largest size, with no checklist." % (names(large), "is" if len(large) == 1 else "are"),
+            "Split each into steps you can finish in a day, as a checklist or as smaller tasks.", large)
+    stuck = s["stuck"]
+    if stuck:
+        add("stuck-in-progress", 2, False, "%s in progress for over %d days" % (plural(len(stuck), "task"), STUCK_DAYS),
+            "%s started long ago and %s still open." % (names(stuck), "is" if len(stuck) == 1 else "are"),
+            "Name what blocks it, split off the part that is done, or move it back to the backlog.", stuck)
+    if s["open"] and not s["ready"]:
+        add("all-blocked", 3, False, "Every open task is blocked", "%d open tasks, none can start." % s["open"],
+            "Work on a blocker, even in another project, or remove a blocker that no longer holds.")
+    if s["active"] > MAX_ACTIVE:
+        add("too-much-at-once", 1, False, "%d tasks in progress at once" % s["active"],
+            "More than %d open fronts spread the effort thin." % MAX_ACTIVE, "Finish or park one before starting another.")
+    if value >= 4 and not s["reward"]:
+        add("reward-unclear", 1, True, "The reward is not written down",
+            "Value is %d of 5, but what finishing gives you is not said." % value,
+            "Write one line in Settings › Goal › Reward: what you get when this is done.")
+    if s["confidence"] and s["confidence"] <= 2:
+        add("low-confidence", 1, True, "Low confidence you can reach the goal", "Confidence is %d of 5." % s["confidence"],
+            "Next, pick the task that would most reduce the doubt: a test, a question, a prototype.")
+    if (value or s["confidence"]) and (s["days_since_check_in"] is None or s["days_since_check_in"] >= CHECK_IN_DAYS):
+        add("goal-check-in", 1, True,
+            "Goal not checked for %d days" % s["days_since_check_in"] if s["last_check_in"] else "Goal never checked",
+            "The last goal log entry is from %s." % s["last_check_in"] if s["last_check_in"] else "The goal log is empty.",
+            "Check in: is the confidence still %s of 5, and is the reward still worth it?" % (s["confidence"] or "unset"))
+    out.sort(key=lambda i: -i["severity"])  # stable, like Array.prototype.sort
+    return out[:limit]
+
+
+def smallest_win(p, ready, s):
+    """A ready task of the smallest size, in the next milestone if possible."""
+    nxt = s["next_milestone"]["name"] if s["next_milestone"] else None
+    ranked = sorted(ready, key=lambda t: (points_of(p, t), 0 if nxt is not None and t["milestone"] == nxt else 1, rank_or_none(p, t)))
+    return ranked[0] if ranked else None
+
+
+def goal_review(p, s, today):
+    """The goal side of a project, for a check-in: whether one is due, why (the goal rules that fire), and the log.
+    A check-in (any goal log entry) answers the reasons for CHECK_IN_QUIET_DAYS days: none is due meanwhile."""
+    reasons = [i["id"] for i in project_insights(p, s, today, limit=100) if i["goal"]]
+    quiet = s["days_since_check_in"] is not None and s["days_since_check_in"] < CHECK_IN_QUIET_DAYS
+    return {"check_in_due": bool(reasons) and not quiet, "reasons": reasons, "log": list(reversed(p["goal_log"]))[:10]}
+
+
+def rank_tasks(p, s, today):
+    """Tasks the project can work on now, best first, each with its score and at most three reasons."""
+    if s["health"] == "inactive":
+        return []
+    model = p["model"]
+    n = len(model["priorities"])
+    nxt = s["next_milestone"]
+    share = nxt["points_done"] / nxt["points"] if nxt and nxt["points"] else 0
+    stuck_project = s["health"] in ("stagnating", "abandoned")
+    multiplier = WEIGHTS["valueBase"] + WEIGHTS["valueStep"] * s["value"] if s["value"] else 1
+    out = []
+    for t in (t for t in p["tasks"] if is_ready(t)):
+        parts = []
+
+        def add(weight, why):
+            if weight:
+                parts.append((weight, why))
+
+        rank = priority_rank(model, t["priority"])
+        if rank == 0:
+            add(WEIGHTS["priorityNone"], "")
+        else:
+            add(js_round(WEIGHTS["priorityTop"] * (n - min(rank, n + 1) + 1) / n), "%s priority" % t["priority"] if rank == 1 else "")
+        if t["due"] and DATE_RE.match(t["due"]) and valid_date(t["due"]):
+            d = days_between(today, t["due"])
+            if d < 0:
+                add(WEIGHTS["overdue"], "overdue %s" % plural(-d, "day"))
+            elif d <= 3:
+                add(WEIGHTS["dueIn3"], "due today" if d == 0 else "due in %s" % plural(d, "day"))
+            elif d <= 7:
+                add(WEIGHTS["dueIn7"], "due in %d days" % d)
+        if nxt and t["milestone"] == nxt["name"]:
+            add(js_round(WEIGHTS["nextMilestone"] * (0.5 + share)), "moves %s (%d of %d)" % (nxt["name"], nxt["done"], nxt["total"]))
+            if nxt["state"] == "overdue":
+                add(WEIGHTS["milestoneOverdue"], "%s is overdue" % nxt["name"])
+            elif nxt["due"] and days_between(today, nxt["due"]) <= 14:
+                add(WEIGHTS["milestoneSoon"], "%s due in %d days" % (nxt["name"], days_between(today, nxt["due"])))
+        waiting = sum(1 for r in t["blocks"] if not r["closed"])
+        if waiting:
+            add(min(WEIGHTS["unblocksEach"] * waiting, WEIGHTS["unblocksMax"]), "unblocks %s" % plural(waiting, "task"))
+        if t["kind"] == "active":
+            add(WEIGHTS["inProgress"], "in progress since %s" % t["started"] if t["started"] else "in progress")
+        if stuck_project and is_small(p, t):
+            add(WEIGHTS["smallWin"], "small, visible result")
+        if is_large_without_steps(p, t):
+            add(WEIGHTS["largeNoSteps"], "large, no steps yet")
+        raw = sum(w for w, _ in parts)
+        add(js_round(raw * (multiplier - 1)),
+            "high-value project" if s["value"] >= 4 else "low-value project" if s["value"] and s["value"] <= 2 else "")
+        reasons = [why for _, why in sorted((x for x in parts if x[1]), key=lambda x: -abs(x[0]))][:3]
+        out.append({"task": t, "project": p["path"], "score": sum(w for w, _ in parts), "reasons": reasons})
+    out.sort(key=lambda r: (-r["score"], r["task"]["title"].casefold()))
+    return out
+
+
+def analyze(projects, today, limit=5, per_project=2):
+    """The engine over many projects: a report per project that is not archived, and the best next tasks across
+    them (at most `per_project` from each, so one big project does not fill the list)."""
+    reports = []
+    for p in projects:
+        if p["status"] == "archived":
+            continue
+        s = project_signals(p, today)
+        reports.append({"project": p, "signals": s, "insights": project_insights(p, s, today),
+                        "next": rank_tasks(p, s, today), "goal": goal_review(p, s, today)})
+    best = sorted((r for rep in reports for r in rep["next"][:per_project]), key=lambda r: -r["score"])[:limit]
+    signals = [r["signals"] for r in reports]
+    return {
+        "today": today,
+        "projects": reports,
+        "next": best,
+        "totals": {
+            "done7": sum(s["done7"] for s in signals),
+            "points7": sum(s["weeks"][-1]["points"] for s in signals),
+            "active": sum(s["active"] for s in signals),
+            "overdue": sum(s["overdue"] for s in signals),
+            "moving": sum(1 for s in signals if s["health"] == "moving"),
+            "live": sum(1 for s in signals if s["health"] not in ("inactive", "finished")),
+        },
+    }
+
+
+def task_brief(p, t):
+    """The same short form of a task in every engine result."""
+    return {"path": t["path"], "title": t["title"], "status": t["status"], "priority": t["priority"], "effort": t["effort"],
+            "points": points_of(p, t), "due": t["due"], "milestone": t["milestone"], "started": t["started"]}
+
+
+def suggestion_out(r, p):
+    return dict(task_brief(p, r["task"]), project=r["project"], score=r["score"], reasons=r["reasons"])
+
+
 def _tool(name, title, description, properties, required, read_only=False, destructive=False,
           idempotent=False, output=None):
     tool = {
@@ -927,6 +1503,8 @@ def _tool(name, title, description, properties, required, read_only=False, destr
 _PATH = {"type": "string", "description": "Path relative to the workspace root, e.g. my-project/tasks/fix-bug.md"}
 _PROJECT = {"type": "string", "description": "Project folder name, as listed by list_projects"}
 _REVISION = {"type": "string", "description": "The revision returned by read_file or an earlier write"}
+_TODAY = {"type": "string", "description": "Optional YYYY-MM-DD to compute as of (default: today)"}
+_DRY_RUN = {"type": "boolean", "description": "true: check the change and return it without writing anything"}
 _TASK_PROPS = {
     "status": {"type": "string", "description": "One of the project's statuses (see get_project)"},
     "priority": {"type": "string", "description": "One of the project's priorities, highest first (see get_project); empty clears it"},
@@ -1015,8 +1593,74 @@ MCP_TOOLS = [
           {"path": dict(_PATH, description="The task file, e.g. my-project/tasks/fix-bug.md"),
            "fields": {"type": "object", "properties": _TASK_PROPS, "additionalProperties": False,
                       "description": "Only the fields to change"},
-           "revision": dict(_REVISION, description="Optional: revision from read_file/list_tasks; the update is refused if the file changed since")},
+           "revision": dict(_REVISION, description="Optional: revision from read_file/list_tasks; the update is refused if the file changed since"),
+           "dry_run": _DRY_RUN},
           ["path", "fields"], idempotent=True, output=_TASK_OUT),
+    # -- insight: the motivation engine, read-only. Facts from code: agents explain and act on them, never redo them. --
+    _tool("whats_next", "What to work on next",
+          "The best tasks to work on next across all projects, ranked by the motivation engine (goal first: priority, "
+          "milestones, due dates, blockers; value as a multiplier), each with its score and up to 3 reasons, plus each "
+          "project's momentum in one line and totals for the last 7 days. The same ranking the Taski app shows. Present "
+          "and explain it; do not re-rank.",
+          {"today": _TODAY, "limit": {"type": "integer", "description": "How many tasks (default 5)"},
+           "per_project": {"type": "integer", "description": "At most this many from one project (default 2)"}},
+          [], read_only=True, idempotent=True,
+          output={"today": {"type": "string"}, "totals": {"type": "object"},
+                  "next": {"type": "array", "items": {"type": "object"}}, "projects": {"type": "array", "items": {"type": "object"}}}),
+    _tool("review_project", "Review a project's progress",
+          "Where one project stands today, computed by the motivation engine: momentum (moving, steady, slowing, stagnating, "
+          "overdue-milestone, abandoned, finished, inactive) and why, counts, traction (points this 14 days against the 14 "
+          "before), pace, points per week, every milestone's forecast (points left, projected date, pace needed, fit, state, "
+          "and when late or overdue a fix: the date the pace makes, or the points and tasks to move out), every insight "
+          "(most severe first, each with one suggestion and the tasks it names), large tasks with no steps, stuck tasks, "
+          "and the ready tasks ranked best first with reasons. To change the order, change a task's inputs (priority, "
+          "milestone, effort, blockers) or split it; the ranking follows.",
+          {"project": _PROJECT, "today": _TODAY, "limit": {"type": "integer", "description": "How many ranked tasks (default 10)"}},
+          ["project"], read_only=True, idempotent=True,
+          output={"project": {"type": "string"}, "today": {"type": "string"}, "health": {"type": "string"},
+                  "milestones": {"type": "array"}, "insights": {"type": "array"}, "next": {"type": "array"}}),
+    _tool("goal_review", "Review progress against the goal",
+          "How a project stands against its goal, for one project or all: value, confidence and reward; motivation after "
+          "Temporal Motivation Theory, M = (E × V) / (1 + Γ × D), with each factor and the weakest one (the lever: "
+          "expectancy, value, delay or focus) and what pulling it means; traction, the streak of weeks with work done, this "
+          "week's wins, the next milestone and its forecast, milestones reached in the last 7 days, whether a goal "
+          "check-in is due and why (the goal rules that fire; after a check-in none is due for 7 days), and the goal log "
+          "(newest first).",
+          {"project": dict(_PROJECT, description="Project folder name; leave out for every active project"), "today": _TODAY},
+          [], read_only=True, idempotent=True,
+          output={"today": {"type": "string"}, "projects": {"type": "array", "items": {"type": "object"}}}),
+    # -- actions: changes an agent makes after a review; each takes dry_run to show the change without making it --
+    _tool("set_goal", "Set or check in on a project's goal",
+          "Change a project's value (1-5), confidence (1-5) or reward (one line), and record each change in the README's "
+          "`## Goal log` with today's date and the note. Values given unchanged are logged as confirmed. With only a note, "
+          "records a check-in. Every change or check-in resets the check-in clock in goal_review.",
+          {"project": _PROJECT,
+           "value": {"type": ["integer", "null"], "description": "How much the result matters, 1 to 5; null clears it"},
+           "confidence": {"type": ["integer", "null"], "description": "How sure you are to reach it, 1 to 5; null clears it"},
+           "reward": {"type": ["string", "null"], "description": "What finishing gives, one line; empty or null clears it"},
+           "note": {"type": "string", "description": "Why, in one line (the user's words where you have them)"},
+           "dry_run": _DRY_RUN},
+          ["project"], idempotent=False, output={"project": {"type": "string"}, "changes": {"type": "array"}}),
+    _tool("plan_milestone", "Re-plan a milestone",
+          "Move a milestone's due date and/or move tasks out of it (to another milestone or none), so the plan fits the "
+          "pace. A date change is recorded in the goal log (it counts as a slip when later). review_project's fix gives "
+          "the date the pace makes and the tasks to move out.",
+          {"project": _PROJECT, "milestone": {"type": "string", "description": "One of the project's own milestones"},
+           "due": {"type": "string", "description": "New due date YYYY-MM-DD; empty string removes the date"},
+           "move_tasks": {"type": "array", "items": {"type": "string"}, "description": "Tasks to move out: path or slug"},
+           "to_milestone": {"type": "string", "description": "Where the moved tasks go: another milestone, or empty for none (default)"},
+           "note": {"type": "string", "description": "Why, in one line"},
+           "dry_run": _DRY_RUN},
+          ["project", "milestone"], idempotent=False, output={"project": {"type": "string"}, "changes": {"type": "array"}}),
+    _tool("split_task", "Split a task into steps",
+          "Add unticked checklist items to a task (after its last checklist item, or at the end), so a large task gets "
+          "next steps it can start from. Each step one line, small enough to finish in a day. For separate tasks use "
+          "create_task.",
+          {"path": dict(_PATH, description="The task file, e.g. my-project/tasks/big-thing.md"),
+           "steps": {"type": "array", "items": {"type": "string"}, "description": "The steps, in order (1 to 12)"},
+           "revision": dict(_REVISION, description="Optional: the update is refused if the file changed since"),
+           "dry_run": _DRY_RUN},
+          ["path", "steps"], idempotent=False, output={"path": {"type": "string"}, "changes": {"type": "array"}}),
     _tool("list_files", "List files",
           "List the files and folders in a folder, or with recursive=true its whole tree. Files come with size, "
           "updated_at (UTC), revision and, with hash=true, sha256 of the content. since=<ISO time> leaves out files "
@@ -1052,6 +1696,27 @@ MCP_TOOLS = [
           "Delete a Markdown or text file. Pass its revision to be safe. Links to it are not removed.",
           {"path": _PATH, "revision": _REVISION}, ["path"], destructive=True, idempotent=True),
 ]
+
+# Tools come in layers; a client may ask for only some (`--tools` or `/mcp?tools=insight,actions`), so each agent
+# sees the tools its job needs: a coach only insight, a health checker insight, records and actions.
+TOOL_LAYERS = {
+    "records": ("list_projects", "get_project", "list_tasks", "create_task", "update_task"),
+    "insight": ("whats_next", "review_project", "goal_review"),
+    "actions": ("set_goal", "plan_milestone", "split_task"),
+    "files": ("list_files", "read_file", "write_file", "make_folder", "move_file", "delete_file"),
+}
+assert sorted(n for names in TOOL_LAYERS.values() for n in names) == sorted(t["name"] for t in MCP_TOOLS)
+
+
+def tool_layers(value):
+    """The layer names in a `tools` setting (comma-separated), or None for all. Raises ValueError on an unknown one."""
+    names = split_list(value)
+    if not names:
+        return None
+    unknown = [n for n in names if n not in TOOL_LAYERS]
+    if unknown:
+        raise ValueError("unknown tool layer %s; layers: %s" % (", ".join(unknown), ", ".join(TOOL_LAYERS)))
+    return tuple(names)
 
 
 def link_relations(graph):
@@ -1388,8 +2053,15 @@ class McpError(Exception):
 
 
 class McpServer:
-    def __init__(self, workspace):
+    def __init__(self, workspace, layers=None):
         self.workspace = workspace
+        self.layers = layers  # tool layers this client may use (see TOOL_LAYERS); None: all
+
+    def tools(self):
+        if self.layers is None:
+            return MCP_TOOLS
+        names = {n for layer in self.layers for n in TOOL_LAYERS[layer]}
+        return [t for t in MCP_TOOLS if t["name"] in names]
 
     # -- JSON-RPC plumbing --
 
@@ -1445,7 +2117,7 @@ class McpServer:
         if method == "events/unsubscribe":
             return self.events_unsubscribe(params)
         if method == "tools/list":
-            return {"tools": MCP_TOOLS}
+            return {"tools": self.tools()}
         if method == "tools/call":
             return self.call_tool(params.get("name"), params.get("arguments") or {})
         if method.startswith("notifications/"):
@@ -1495,7 +2167,7 @@ class McpServer:
     # -- tools --
 
     def call_tool(self, name, args):
-        tool = getattr(self, "tool_%s" % name, None) if name in [t["name"] for t in MCP_TOOLS] else None
+        tool = getattr(self, "tool_%s" % name, None) if name in [t["name"] for t in self.tools()] else None
         if tool is None:
             raise McpError(-32602, "unknown tool: %s" % name)
         if not isinstance(args, dict):
@@ -1622,7 +2294,7 @@ class McpServer:
         fields, body = frontmatter(text)
         name = path.rsplit("/", 1)[-1]
         slug = path.rsplit("/", 2)[-2] if name.lower() == "readme.md" else name[:-3]
-        status = fields.get("status") or "todo"
+        status = fields.get("status") or model["initial"]  # like the app: a task without one is in the first status
         return {
             "_project": path.split("/", 1)[0],
             "_own": {kind: split_list(fields.get(key)) for kind, key in RELATIONS.items()},
@@ -2043,10 +2715,273 @@ class McpServer:
                 text = set_field(text, key, checked[key])
         for kind, names in relations.items():
             text = set_field(text, RELATIONS[kind], ", ".join(names) if names else None)
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "path": path, "fields": dict(checked, **{k: v or None for k, v in relations.items()}),
+                    "changes": ["%s: %s" % (k, "cleared" if v is None else v) for k, v in checked.items()]}
         self.workspace.write(path, text.encode("utf-8"), if_match=current)
         updated = self.public(self.find_task(self.load_graph()[1], path))
         emit_mcp_event("task.updated", dict(updated, project=project, changed=sorted(fields)))
         return updated
+
+    # -- motivation engine (insight) --
+
+    def engine_run(self, args):
+        """(today, projects as the engine reads them, titles) over every allowed project."""
+        today = self.arg(args, "today", False) or datetime.date.today().isoformat()
+        if not valid_date(today):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "today must be a real date as YYYY-MM-DD, got %r" % today)
+        models, graph = self.load_graph()
+        projects, titles = [], {}
+        for name in graph:
+            text = self.load_project(name)[1]
+            titles[name] = title_of(frontmatter(text)[1], name)
+            projects.append(engine_project(name, models[name], text, graph[name]))
+        return today, projects, titles
+
+    @staticmethod
+    def count(args, key, default):
+        value = args.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a whole number from 1 to 100" % key)
+        return value
+
+    @staticmethod
+    def forecast_out(f, burnup=False):
+        """A forecast for agents: pace per week instead of per day; the burn-up only where asked."""
+        out = dict(f, pace_per_week=round1(f["pace"] * 7), pace_needed_per_week=round1(f["pace_needed"] * 7))
+        for key in ("pace", "pace_needed") + (() if burnup else ("burnup", "start")):
+            del out[key]
+        return out
+
+    def tool_whats_next(self, args):
+        limit, per_project = self.count(args, "limit", 5), self.count(args, "per_project", 2)
+        today, projects, titles = self.engine_run(args)
+        result = analyze(projects, today, limit=limit, per_project=per_project)
+        by_name = {p["path"]: p for p in projects}
+        return {
+            "today": today, "totals": result["totals"],
+            "next": [suggestion_out(r, by_name[r["project"]]) for r in result["next"]],
+            "projects": [{"project": rep["project"]["path"], "title": titles[rep["project"]["path"]],
+                          "health": rep["signals"]["health"], "health_reason": rep["signals"]["health_reason"],
+                          "ready": rep["signals"]["ready"], "overdue": rep["signals"]["overdue"]} for rep in result["projects"]],
+        }
+
+    def engine_project_of(self, args, project):
+        """(today, engine project, title) of one project, checked."""
+        self.load_project(project)
+        today, projects, titles = self.engine_run(args)
+        return today, next(q for q in projects if q["path"] == project), titles[project]
+
+    def tool_review_project(self, args):
+        project = self.arg(args, "project")
+        limit = self.count(args, "limit", 10)
+        today, p, title = self.engine_project_of(args, project)
+        s = project_signals(p, today)
+        ranked = rank_tasks(p, s, today)
+        return {
+            "project": project, "title": title, "today": today, "status": p["status"],
+            "health": s["health"], "health_reason": s["health_reason"],
+            "counts": {k: s[k] for k in ("open", "ready", "active", "blocked", "overdue", "done7", "done30", "done_prev30",
+                                         "points30", "points_prev30")},
+            "last_finished": s["last_finished"] or None,
+            "days_since_finished": s["days_since_finished"], "days_since_activity": s["days_since_activity"],
+            "pace_per_week": round1(s["pace"] * 7), "traction": s["traction"], "streak_weeks": s["streak"],
+            "weeks": s["weeks"], "efforts": p["model"]["efforts"],
+            "milestones": [self.forecast_out(f, burnup=True) for f in s["milestones"]],
+            "next_milestone": s["next_milestone"]["name"] if s["next_milestone"] else None,
+            "insights": project_insights(p, s, today, limit=100),
+            "large_without_steps": [task_brief(p, t) for t in s["large_without_steps"]],
+            "stuck": [task_brief(p, t) for t in s["stuck"]],
+            "next": [suggestion_out(r, p) for r in ranked[:limit]],
+            "ready_count": len(ranked),
+        }
+
+    def tool_goal_review(self, args):
+        project = self.arg(args, "project", False)
+        if project:
+            today, p, title = self.engine_project_of(args, project)
+            chosen, titles = [p], {project: title}
+        else:
+            today, projects, titles = self.engine_run(args)
+            chosen = [p for p in projects if p["status"] not in ("archived", "paused")]
+        out = []
+        for p in chosen:
+            s = project_signals(p, today)
+            goal = goal_review(p, s, today)
+            m = s["motivation"]
+            out.append({
+                "project": p["path"], "title": titles[p["path"]], "status": p["status"],
+                "health": s["health"], "health_reason": s["health_reason"],
+                "value": s["value"] or None, "confidence": s["confidence"] or None, "reward": s["reward"] or None,
+                "motivation": dict(m, lever_hint=LEVER_HINTS[m["lever"]]) if m else None,
+                "traction": s["traction"], "streak_weeks": s["streak"],
+                "points_this_week": s["weeks"][-1]["points"], "points30": s["points30"],
+                "wins": [task_brief(p, t) for t in s["wins"]],
+                "next_milestone": self.forecast_out(s["next_milestone"]) if s["next_milestone"] else None,
+                "milestones_reached": [f["name"] for f in s["milestones"]
+                                       if f["reached"] and days_between(f["reached"], today) < 7],
+                "check_in_due": goal["check_in_due"], "check_in_reasons": goal["reasons"],
+                "goal_insights": [i for i in project_insights(p, s, today, limit=100) if i["goal"]],
+                "last_check_in": s["last_check_in"] or None, "goal_log": goal["log"],
+            })
+        return {"today": today, "projects": out}
+
+    # -- actions --
+
+    def readme_of(self, project):
+        """(path, text, revision) of a project README that exists."""
+        self.load_project(project)
+        path = project + "/README.md"
+        try:
+            data, rev = self.workspace.read(path)
+        except FileNotFoundError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "project %s has no README.md to hold its goal" % project)
+        return path, data.decode("utf-8"), rev
+
+    @staticmethod
+    def line_arg(args, key):
+        value = args.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a single-line string" % key)
+        return value.strip()
+
+    def tool_set_goal(self, args):
+        project = self.arg(args, "project")
+        path, text, rev = self.readme_of(project)
+        fields, _ = frontmatter(text)
+        note = self.line_arg(args, "note")
+        today = datetime.date.today().isoformat()
+        changes, lines, confirmed = [], [], []
+        for key in ("value", "confidence", "reward"):
+            if key not in args:
+                continue
+            value = args[key]
+            if key == "reward":
+                if value is not None and (not isinstance(value, str) or "\n" in value or "\r" in value):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "reward must be one line of text, or null to clear it")
+                new = (value or "").strip()
+                old = (fields.get("reward") or "").strip()
+            else:
+                if value is not None and (isinstance(value, bool) or value not in (1, 2, 3, 4, 5)):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a whole number from 1 to 5, or null to clear it" % key)
+                new = "" if value is None else str(value)
+                old = str(scale(fields.get(key)) or "")
+            if new == old:
+                confirmed.append("%s %s" % (key, new or "unset"))
+                continue
+            text = set_field(text, key, new or None)
+            changes.append("%s: %s → %s" % (key, old or "none", new or "none"))
+            lines.append(goal_log_line(today, key, old, new, note))
+        if not lines:
+            if not note and not confirmed:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "give value, confidence, reward or a note (a check-in)")
+            check = "; ".join(filter(None, ["confirmed " + ", ".join(confirmed) if confirmed else "", note]))
+            lines.append(goal_log_line(today, "check-in", note=check))
+            changes.append("check-in: %s" % check)
+        for line in lines:
+            text = append_to_section(text, "Goal log", line)
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "project": project, "changes": changes, "log_lines": lines}
+        before = self.snapshot(path)
+        self.workspace.write(path, text.encode("utf-8"), if_match=rev)
+        self.write_event(path, before, False, "set_goal")
+        fields, _ = frontmatter(text)
+        return {"project": project, "path": path, "changes": changes, "log_lines": lines, "value": scale(fields.get("value")),
+                "confidence": scale(fields.get("confidence")), "reward": (fields.get("reward") or "").strip() or None,
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+    def tool_plan_milestone(self, args):
+        project = self.arg(args, "project")
+        name = self.arg(args, "milestone").strip()
+        path, text, rev = self.readme_of(project)
+        model = self.load_project(project)[0]
+        milestones = [dict(m) for m in model["milestones"]]
+        target = next((m for m in milestones if m["name"] == name), None)
+        if target is None:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown milestone %r; this project's own milestones: %s"
+                           % (name, ", ".join(m["name"] for m in milestones) or "none"))
+        note = self.line_arg(args, "note")
+        dry = self.flag(args, "dry_run")
+        changes, line = [], None
+        if "due" in args:
+            due = self.line_arg(args, "due")
+            if due and not valid_date(due):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "due must be a real date as YYYY-MM-DD, or empty to remove it")
+            if due != target["due"]:
+                line = goal_log_line(datetime.date.today().isoformat(), "%s due" % name, target["due"], due, note)
+                changes.append("%s due: %s → %s" % (name, target["due"] or "none", due or "none"))
+                target["due"] = due
+                text = set_field(text, "milestones", ", ".join("%s (%s)" % (m["name"], m["due"]) if m["due"] else m["name"]
+                                                                for m in milestones))
+                text = append_to_section(text, "Goal log", line)
+        moves = args.get("move_tasks") or []
+        if not isinstance(moves, list) or not all(isinstance(m, str) and m.strip() for m in moves):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "move_tasks must be a list of task paths or slugs")
+        to = self.line_arg(args, "to_milestone")
+        if to == name:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "to_milestone must differ from the milestone")
+        if moves:
+            self.checked_value("milestone", to, model)  # checks the name (empty is fine)
+            _, graph = self.load_graph()
+            tasks = {t["path"]: t for t in graph.get(project, [])}
+            by_slug = {t["slug"]: t for t in tasks.values()}
+            for raw in moves:
+                task = tasks.get(raw.strip()) or by_slug.get(raw.strip())
+                if task is None:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "no task %r in project %s" % (raw, project))
+                if task["milestone"] != name:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s is not in milestone %s" % (task["path"], name))
+                changes.append("%s: milestone %s → %s" % (task["path"], name, to or "none"))
+        if not changes:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "nothing to change: give a new due date or tasks to move")
+        if dry:
+            return {"dry_run": True, "project": project, "changes": changes, "log_lines": [line] if line else []}
+        if line:
+            before = self.snapshot(path)
+            self.workspace.write(path, text.encode("utf-8"), if_match=rev)
+            self.write_event(path, before, False, "plan_milestone")
+        for raw in moves:
+            task = tasks.get(raw.strip()) or by_slug.get(raw.strip())
+            self.tool_update_task({"path": task["path"], "fields": {"milestone": to or None}})
+        out = {"project": project, "path": path, "changes": changes, "log_lines": [line] if line else []}
+        if line:
+            out["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return out
+
+    def tool_split_task(self, args):
+        path = self.arg(args, "path")
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 12 or not all(isinstance(s, str) and s.strip() and "\n" not in s for s in steps):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "steps must be a list of 1 to 12 one-line strings")
+        parts = self.workspace.resolve(path)[1].split("/")
+        if len(parts) < 3 or parts[1] != "tasks" or not parts[-1].lower().endswith(".md"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "path must be a task file like <project>/tasks/<name>.md")
+        self.load_project(parts[0])
+        data, current = self.workspace.read(path)
+        wanted = self.arg(args, "revision", False)
+        if wanted and wanted != current:
+            raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
+        text = data.decode("utf-8")
+        eol = eol_of(text)
+        lines = split_lines(text)
+        items = ["- [ ] %s" % " ".join(s.split()) for s in steps]
+        last = max((i for i in prose_indexes(lines) if CHECK_RE.match(lines[i])), default=-1)
+        if last >= 0:
+            lines[last + 1:last + 1] = items
+        else:
+            while lines and lines[-1] == "":
+                lines.pop()
+            lines += [""] + items + [""]
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "path": path, "changes": ["add step: %s" % s for s in items]}
+        before = self.snapshot(path)
+        _, rev = self.workspace.write(path, eol.join(lines).encode("utf-8"), if_match=current)
+        self.write_event(path, before, False, "split_task")
+        progress = checklist_progress(eol.join(lines))
+        return {"path": path, "changes": ["add step: %s" % s for s in items], "progress": progress, "revision": rev,
+                "sha256": hashlib.sha256(eol.join(lines).encode("utf-8")).hexdigest()}
 
     @staticmethod
     def flag(args, key):
@@ -2177,11 +3112,12 @@ def serve_stdio(mcp, stdin=None, stdout=None):
             stdout.flush()
 
 
-def make_server(root, host="127.0.0.1", port=8000, quiet=False, projects=None, allow_hosts=()):
+def make_server(root, host="127.0.0.1", port=8000, quiet=False, projects=None, allow_hosts=(), layers=None):
     handler = type("BoundHandler", (Handler,), {
         "workspace": Workspace(root, projects),
         "mcp_workspace": Workspace(root, projects),
         "mcp_hosts": tuple(allow_hosts),
+        "mcp_layers": layers,
     })
     server = ThreadingHTTPServer((host, port), handler)
     server.quiet = quiet
@@ -2199,6 +3135,8 @@ def main(argv=None):
                         help="also accept this Host name on /mcp, e.g. a LAN IP or DNS name (repeatable)")
     parser.add_argument("--allow-private-webhooks", action="store_true",
                         help="let MCP event webhooks use http and private or loopback addresses (default: public https only)")
+    parser.add_argument("--tools", default="", metavar="LAYERS",
+                        help="MCP tool layers to offer, comma-separated: %s (default: all)" % ", ".join(TOOL_LAYERS))
     parser.add_argument("--mcp", action="store_true",
                         help="speak MCP on stdin/stdout instead of serving HTTP")
     args = parser.parse_args(argv)
@@ -2208,6 +3146,10 @@ def main(argv=None):
     root = os.path.expanduser(args.root)
     if not os.path.isdir(root):
         sys.exit("Workspace folder not found: %s" % root)
+    try:
+        layers = tool_layers(args.tools)
+    except ValueError as e:
+        sys.exit(str(e))
     for name in args.project or []:
         if name.startswith(".") or "/" in name or not os.path.isdir(os.path.join(root, name)):
             sys.exit("Project folder not found in %s: %s" % (root, name))
@@ -2215,7 +3157,7 @@ def main(argv=None):
     if args.mcp:
         print("Taski MCP (stdio): %s" % os.path.realpath(root), file=sys.stderr)
         try:
-            serve_stdio(McpServer(Workspace(root, args.project)))
+            serve_stdio(McpServer(Workspace(root, args.project), layers))
         except KeyboardInterrupt:
             pass
         return
@@ -2223,7 +3165,7 @@ def main(argv=None):
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("Warning: binding to %s exposes your files to the network." % args.host, file=sys.stderr)
 
-    server = make_server(root, args.host, args.port, projects=args.project, allow_hosts=args.allow_host)
+    server = make_server(root, args.host, args.port, projects=args.project, allow_hosts=args.allow_host, layers=layers)
     print("Taski workspace: %s" % os.path.realpath(root))
     print("Open http://%s:%d/taski.html" % (args.host, args.port))
     print("MCP:  http://%s:%d/mcp%s" % (args.host, args.port, "  (projects: %s)" % ", ".join(args.project) if args.project else ""))

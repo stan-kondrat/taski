@@ -7,7 +7,7 @@
 const { appendToSection, getTitle, parseFrontmatter, sectionLinks, setField, slugify } = Taski.markdown;
 const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
 const { ForbiddenError, NotFoundError } = Taski.storage;
-const { linkRelations, loadTask, epicsFrom, milestoneRewards, milestonesFrom, splitList, taskComparator, workflowFrom } = Taski.tasks;
+const { linkRelations, loadTask, epicsFrom, goalLog, goalLogLine, milestoneRewards, milestonesFrom, splitList, taskComparator, today, workflowFrom } = Taski.tasks;
 
 /**
  * @typedef {Object} FileText
@@ -30,6 +30,7 @@ const { linkRelations, loadTask, epicsFrom, milestoneRewards, milestonesFrom, sp
  * @property {number} value        How much the result matters, 1 to 5 (README `value`), or 0 when not set.
  * @property {number} confidence   How sure you are to reach it, 1 to 5 (README `confidence`), or 0 when not set.
  * @property {string} reward       What finishing gives you (README `reward`), or empty.
+ * @property {import('./tasks.js').GoalLogEntry[]} goalLog  The README's `## Goal log`, oldest first.
  * @property {{milestones: (import('./tasks.js').Milestone & {from: string})[], epics: (import('./tasks.js').Epic & {from: string})[]}} [inherited]
  *   Milestones and epics of ancestor projects this project does not declare itself (`from` is the declaring project); set by `linkInheritance`.
  * @property {{milestone: Map<string, SubTask[]>, epic: Map<string, SubTask[]>}} [sub]
@@ -200,6 +201,7 @@ async function loadProject(storage, path) {
     value: scale(fm?.fields.get('value')),
     confidence: scale(fm?.fields.get('confidence')),
     reward: (fm?.fields.get('reward') || '').trim(),
+    goalLog: readme ? goalLog(readme.text) : [],
     files: readme ? sectionLinks(readme.text, 'Files').map((l) => ({ text: l.text, href: l.href, path: resolveRelative(readmePath, l.href) })) : [],
     tasks: tasks.sort(taskComparator(workflow)),
     warnings,
@@ -292,17 +294,54 @@ async function createProject(storage, workspace, title, parent = '') {
 }
 
 /**
+ * Goal log lines for a change of README fields: a line per changed value, confidence, reward or milestone date
+ * (`MVP due: 2026-12-14 → 2027-01-16`), all with the same note. A check-in with nothing changed is one
+ * `check-in` line naming the goal fields it confirmed. The Python twin is McpServer.tool_set_goal.
+ * @param {Map<string, string>} before  README frontmatter now.
+ * @param {Record<string, string>} fields  The new values (only the keys being set).
+ * @param {{note?: string, checkIn?: boolean, day?: string}} [opts]
+ */
+function goalLogLines(before, fields, { note = '', checkIn = false, day = today() } = {}) {
+  const lines = [];
+  const confirmed = [];
+  for (const key of ['value', 'confidence', 'reward']) {
+    if (!(key in fields)) continue;
+    const norm = (/** @type {string | undefined} */ v) => (key === 'reward' ? (v || '').trim() : String(scale(v) || ''));
+    const from = norm(before.get(key));
+    const to = norm(fields[key]);
+    if (from === to) confirmed.push(`${key} ${to || 'unset'}`);
+    else lines.push(goalLogLine({ date: day, field: key, from, to, note }));
+  }
+  if ('milestones' in fields) {
+    const was = new Map(milestonesFrom(before).map((m) => [m.name, m.due]));
+    for (const m of milestonesFrom(new Map([['milestones', fields.milestones]]))) {
+      if (was.has(m.name) && was.get(m.name) !== m.due) lines.push(goalLogLine({ date: day, field: `${m.name} due`, from: was.get(m.name), to: m.due, note }));
+    }
+  }
+  if (!lines.length && checkIn) {
+    const check = [confirmed.length ? `confirmed ${confirmed.join(', ')}` : '', note.trim()].filter(Boolean).join('; ');
+    lines.push(goalLogLine({ date: day, field: 'check-in', note: check }));
+  }
+  return lines;
+}
+
+/**
  * Set fields in the project README (an empty value removes the field),
  * creating the README if the project has none yet. One write for all fields.
+ * Changes to the goal (value, confidence, reward, milestone dates) are also written to its
+ * `## Goal log`, with `note`; `checkIn` logs a check-in even when nothing changed.
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Project} project
  * @param {Record<string, string>} fields
+ * @param {{note?: string, checkIn?: boolean}} [opts]
  */
-async function setProjectFields(storage, project, fields) {
+async function setProjectFields(storage, project, fields, opts = {}) {
   let text = project.readme
     ? project.readme.text
     : ['---', 'type: project', 'status: active', '---', '', `# ${project.title}`, '', '## Tasks', ''].join('\n');
+  const before = parseFrontmatter(text).fields;
   for (const [key, value] of Object.entries(fields)) text = setField(text, key, value.trim() ? value.trim() : null);
+  for (const line of goalLogLines(before, fields, opts)) text = appendToSection(text, 'Goal log', line);
   if (project.readme && text === project.readme.text) return;
   await storage.write(project.readmePath, text, project.readme ? { rev: project.readme.rev } : { create: true });
 }
@@ -402,5 +441,5 @@ function groupTasks(project, key, name) {
   ];
 }
 
-Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields, projectTree, linkInheritance, milestonesOf, epicsOf, groupTasks };
+Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields, goalLogLines, projectTree, linkInheritance, milestonesOf, epicsOf, groupTasks };
 })(window.Taski = window.Taski || {});

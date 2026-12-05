@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Taski — tasks as Markdown files</title>
-  <meta name="description" content="A private, serverless task manager in one static HTML page. Every project and task is a plain Markdown file in Google Drive or a folder on your computer.">
+  <title>Taski — keep every project moving</title>
+  <meta name="description" content="Taski picks what to work on next across all your projects, notices when one stalls, and keeps every task a plain Markdown file in Google Drive or a folder on your computer. No server, no account.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233b6ef5'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -18,8 +18,9 @@
       <nav>
         <a href="demo/">Demo</a>
         <a href="releases/">Download</a>
-        <a class="hide-sm" href="#how">How it works</a>
         <a class="hide-sm" href="#motivation">Motivation engine</a>
+        <a class="hide-sm" href="#agents">AI assistants</a>
+        <a class="hide-sm" href="#how">How it works</a>
         <a class="hide-sm" href="#privacy">Privacy</a>
         <a href="https://github.com/stan-kondrat/taski">GitHub</a>
       </nav>
@@ -27,18 +28,28 @@
 
     <div class="hero">
       <div>
-        <h1>Your tasks are just Markdown files.</h1>
-        <p class="lede">Taski is a personal task manager that is just a static HTML page. No server, no database, no account. Projects and tasks are plain <code>.md</code> files in Google Drive or a folder on your computer — readable by you, editable by any editor, and safe for AI agents to work on.</p>
+        <p class="eyebrow">For people with more projects than time</p>
+        <h1>Keep every project moving.</h1>
+        <p class="lede">Taski picks what to work on next across all your projects, says why, and spots the ones that stall. Your tasks stay plain Markdown files in Google Drive or a folder on your computer, for you and your AI agents.</p>
         <ul class="badges" aria-label="Highlights">
           <li>Static HTML</li><li>Serverless</li><li>Privacy first</li><li>Works offline</li><li>Zero dependencies</li>
         </ul>
         <div class="cta">
           <a class="btn primary" href="app/">Open Taski</a>
-          <a class="btn" href="releases/">Download</a>
           <a class="btn" href="demo/">Try the demo</a>
         </div>
+        <p class="cta-note">Free · No sign-up · Or <a href="releases/">download</a> the single HTML file</p>
       </div>
-      <div class="file" aria-label="Example task file">
+      <div class="hero-visual">
+      <div class="app-card" role="img" aria-label="Example: Taski suggests the next task across three projects and flags one that has stalled">
+        <div class="engine-head"><strong>Next up</strong><span class="muted small">across 3 projects</span></div>
+        <ol class="engine-next">
+          <li><span>Run a k3s cluster on the Pis</span><em>homelab · high priority · due in 3 days · 2 of 3 steps done</em></li>
+          <li><span>Landing page with a waitlist</span><em>side-business · moves MVP · due in 9 days</em></li>
+        </ol>
+        <div class="engine-insight"><strong>tiny-gpt: no progress for 14 days</strong><span>Try: finish one small task with a visible result.</span></div>
+      </div>
+      <div class="file" aria-label="The first task above is this Markdown file">
         <div class="bar">homelab/tasks/k3s-cluster/README.md</div>
 <pre><span class="k">---
 type: task
@@ -52,38 +63,16 @@ status:</span> doing
 
 - [x] Join pi-2 and pi-3 as agents
 - [x] Install MetalLB
-- [ ] Install Longhorn
-
-<span class="h">## Files</span>
-
-- [Install log](<span class="c">./install-log.md</span>)</pre>
+- [ ] Install Longhorn</pre>
+      </div>
       </div>
     </div>
 
-    <section id="how">
-      <h2>Files are the source of truth</h2>
-      <div class="two">
-        <div>
-          <p>Each project is a folder. Each task is a folder with a <code>README.md</code> or a single <code>.md</code> file. A short frontmatter block holds status, priority, due date and tags; everything else is free Markdown.</p>
-          <p>Taski only changes the lines it needs to, so your notes, extra fields and an agent's edits stay intact.</p>
-        </div>
-<pre class="tree">taski/
-├── README.md          ## Projects
-├── AGENTS.md          rules for agents
-├── homelab/
-│   ├── README.md      ## Tasks
-│   └── tasks/
-│       ├── k3s-cluster/
-│       │   ├── README.md
-│       │   └── install-log.md
-│       └── tailscale.md
-├── side-business/
-└── tiny-gpt/</pre>
+    <section id="motivation" class="band">
+      <div class="section-head">
+        <p class="kicker">Motivation engine</p>
+        <h2>Know what to work on next, and why</h2>
       </div>
-    </section>
-
-    <section id="motivation">
-      <h2>A motivation engine that keeps you on your goals</h2>
       <div class="two">
         <div>
           <p>Taski reads the history already in your files — when each task was created, started and finished — and answers three questions: <strong>what to work on next</strong>, <strong>why a project stopped moving</strong>, and <strong>what small change could restart it</strong>.</p>
@@ -117,65 +106,71 @@ status:</span> doing
         <div class="card"><h3>Project health</h3><p>Moving, slowing, stagnating, overdue milestone or possibly abandoned — with up to three insights, each with one thing to try.</p></div>
         <div class="card"><h3>Milestones as quests</h3><p>“Finish 2 tasks → waitlist open.” A burn-up chart shows points done, the pace your date needs, and where your pace lands.</p></div>
         <div class="card"><h3>Effort like story points</h3><p>Size tasks S/M/L or 1, 2, 3, 5, 8 — your scale per project — and track progress in points, not only in tasks.</p></div>
+        <div class="card"><h3>Goal check-ins</h3><p>When a date keeps slipping, scope grows or traction drops, Taski asks you to check in. Every change of value, confidence, reward or date goes to a dated goal log in the README.</p></div>
+        <div class="card"><h3>Same answers for AI agents</h3><p>MCP tools give agents the same numbers: <code>whats_next</code>, <code>review_project</code>, <code>goal_review</code>. Agents explain and act on them instead of guessing their own.</p></div>
       </div>
 
       <h3 class="sub">The math behind it</h3>
       <div class="formulas">
         <figure class="formula">
           <figcaption><span class="f-n">1</span> Motivation</figcaption>
-          <math display="block" aria-label="M equals E times I times V">
-            <mi>M</mi><mo>=</mo><mi>E</mi><mo>&#xD7;</mo><mi>I</mi><mo>&#xD7;</mo><mi>V</mi>
-          </math>
+          <div class="math"><math display="block" aria-label="M equals E times V over 1 plus Gamma times D">
+            <mi>M</mi><mo>=</mo><mfrac><mrow><mi>E</mi><mo>&#xD7;</mo><mi>V</mi></mrow><mrow><mn>1</mn><mo>+</mo><mi>&#x393;</mi><mo>&#xD7;</mo><mi>D</mi></mrow></mfrac>
+          </math></div>
           <dl class="terms">
-            <dt>E</dt><dd>expectancy — can I do it? <span>(confidence)</span></dd>
-            <dt>I</dt><dd>instrumentality — will it pay off? <span>(reward)</span></dd>
-            <dt>V</dt><dd>valence — do I want it? <span>(value)</span></dd>
+            <dt>E</dt><dd>expectancy — can I do it? <span>(confidence, checked against your pace)</span></dd>
+            <dt>V</dt><dd>value — is it worth it? <span>(value, and a written reward)</span></dd>
+            <dt>D</dt><dd>delay — days until the next milestone lands</dd>
+            <dt>&#x393;</dt><dd>impatience — grows when many tasks are in progress</dd>
           </dl>
-          <p>Vroom’s expectancy theory. One factor near zero sinks the product, so Taski flags each one on its own.</p>
-          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Expectancy_theory" target="_blank" rel="noopener noreferrer">Expectancy theory<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Victor_Vroom" target="_blank" rel="noopener noreferrer">Victor Vroom<span class="visually-hidden"> (opens in a new window)</span></a></p>
+          <p>Temporal motivation theory. Taski computes each factor per project and names the weakest one: the lever to pull, such as a small win, the reward, a nearer milestone, or one thing at a time.</p>
+          <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Temporal_motivation_theory" target="_blank" rel="noopener noreferrer">Temporal motivation theory<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Expectancy_theory" target="_blank" rel="noopener noreferrer">Expectancy theory<span class="visually-hidden"> (opens in a new window)</span></a></p>
         </figure>
 
         <figure class="formula">
           <figcaption><span class="f-n">2</span> Task score</figcaption>
-          <math display="block" aria-label="S equals P plus D plus G plus U plus N">
-            <mi>S</mi><mo>=</mo><mi>P</mi><mo>+</mo><mi>D</mi><mo>+</mo><mi>G</mi><mo>+</mo><mi>U</mi><mo>+</mo><mi>N</mi>
-          </math>
+          <div class="math long"><math display="block" aria-label="S equals P plus D plus G times one half plus p plus U plus N, times 0.7 plus 0.1 v">
+            <mi>S</mi><mo>=</mo><mo>(</mo><mi>P</mi><mo>+</mo><mi>D</mi><mo>+</mo><mi>G</mi><mo>&#x22C5;</mo><mo>(</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mo>+</mo><mi>p</mi><mo>)</mo><mo>+</mo><mi>U</mi><mo>+</mo><mi>N</mi><mo>)</mo><mo>&#xD7;</mo><mo>(</mo><mn>0.7</mn><mo>+</mo><mn>0.1</mn><mi>v</mi><mo>)</mo>
+          </math></div>
           <dl class="terms">
             <dt>P</dt><dd>priority — up to 40 by rank</dd>
             <dt>D</dt><dd>due date — +25 overdue, +18 in 3 days</dd>
-            <dt>G</dt><dd>goal — +20 in the next milestone</dd>
+            <dt>G</dt><dd>goal — 20 in the next milestone, &#xD7; (&#xBD; + share done <i>p</i>): 10 at the start, 30 near the finish</dd>
             <dt>U</dt><dd>unblocks — +8 per waiting task</dd>
-            <dt>N</dt><dd>nudges — in progress, value, small wins</dd>
+            <dt>N</dt><dd>nudges — in progress, small wins in a stuck project</dd>
+            <dt>v</dt><dd>project value, 1 to 5 — &#xD7; 0.8 to &#xD7; 1.2</dd>
           </dl>
-          <p>Goals carry the weight; motivation only nudges. Every suggestion lists its top reasons.</p>
+          <p>Goals carry the weight; the pull grows as a milestone nears its finish (the goal-gradient effect). Every suggestion lists its top reasons.</p>
           <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Weighted_sum_model" target="_blank" rel="noopener noreferrer">Weighted sum model<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Goal_setting" target="_blank" rel="noopener noreferrer">Goal setting<span class="visually-hidden"> (opens in a new window)</span></a></p>
         </figure>
 
         <figure class="formula">
           <figcaption><span class="f-n">3</span> Forecast</figcaption>
-          <math display="block" aria-label="T hat equals t zero plus L over pi">
+          <div class="math"><math display="block" aria-label="T hat equals t zero plus L over pi">
             <mover><mi>T</mi><mo>&#x5E;</mo></mover><mo>=</mo><msub><mi>t</mi><mn>0</mn></msub><mo>+</mo><mfrac><mi>L</mi><mi>&#x3C0;</mi></mfrac>
             <mspace width="1.2em"/>
             <msup><mi>&#x3C0;</mi><mo>&#x2217;</mo></msup><mo>=</mo><mfrac><mi>L</mi><mrow><msub><mi>T</mi><mi>d</mi></msub><mo>&#x2212;</mo><msub><mi>t</mi><mn>0</mn></msub></mrow></mfrac>
-          </math>
+          </math></div>
           <dl class="terms">
             <dt>&#x3C0;</dt><dd>pace — points finished per day, last 28 days</dd>
             <dt>L</dt><dd>points left in the milestone</dd>
             <dt>T&#x302;, T<sub>d</sub></dt><dd>projected landing, due date</dd>
+            <dt>&#x3C0; &#xF7; &#x3C0;<sup>&#x2217;</sup></dt><dd>goal fit — below 1, behind</dd>
           </dl>
-          <p>The burn-up chart draws both: where your pace lands, and the pace the date needs.</p>
+          <p>The burn-up chart draws both. When a milestone is late, Taski works out the fix: the date your pace makes, or the points and tasks to move out.</p>
           <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Burndown_chart#Burnup_chart" target="_blank" rel="noopener noreferrer">Burn-up chart<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Velocity_(software_development)" target="_blank" rel="noopener noreferrer">Velocity<span class="visually-hidden"> (opens in a new window)</span></a> · <a class="ext" href="https://en.wikipedia.org/wiki/Planning_poker" target="_blank" rel="noopener noreferrer">Story points<span class="visually-hidden"> (opens in a new window)</span></a></p>
         </figure>
 
         <figure class="formula">
-          <figcaption><span class="f-n">4</span> Momentum</figcaption>
-          <math display="block" aria-label="Delta equals t zero minus t last">
+          <figcaption><span class="f-n">4</span> Momentum and traction</figcaption>
+          <div class="math"><math display="block" aria-label="Delta equals t zero minus t last">
             <mi>&#x394;</mi><mo>=</mo><msub><mi>t</mi><mn>0</mn></msub><mo>&#x2212;</mo><msub><mi>t</mi><mtext>last</mtext></msub>
-          </math>
+          </math></div>
           <dl class="terms rules">
             <dt>&#x394; &#x2265; 14</dt><dd>stagnating — days since a task was finished</dd>
             <dt>&#x394; &#x2265; 30</dt><dd>possibly abandoned — days since any task changed</dd>
             <dt>&#x394; &lt; 7</dt><dd>moving — a task finished this week</dd>
+            <dt>&#x3C4; &#x2264; &#xBE;</dt><dd>losing traction — points in 14 days &#xF7; the 14 before</dd>
           </dl>
           <p>Deterministic rules: the same files on the same day give the same answer. Weights live in <code>motivation.js</code>.</p>
           <p class="refs">Wikipedia: <a class="ext" href="https://en.wikipedia.org/wiki/Teresa_Amabile" target="_blank" rel="noopener noreferrer">Progress principle (Amabile)<span class="visually-hidden"> (opens in a new window)</span></a></p>
@@ -183,8 +178,58 @@ status:</span> doing
       </div>
     </section>
 
+    <section id="how">
+      <div class="section-head">
+        <p class="kicker">Format</p>
+        <h2>Files are the source of truth</h2>
+      </div>
+      <div class="two">
+        <div>
+          <p>Each project is a folder. Each task is a folder with a <code>README.md</code> or a single <code>.md</code> file. A short frontmatter block holds status, priority, due date and tags; everything else is free Markdown.</p>
+          <p>Taski only changes the lines it needs to, so your notes, extra fields and an agent's edits stay intact.</p>
+        </div>
+<pre class="tree">taski/
+├── README.md          ## Projects
+├── AGENTS.md          rules for agents
+├── homelab/
+│   ├── README.md      ## Tasks
+│   └── tasks/
+│       ├── k3s-cluster/
+│       │   ├── README.md
+│       │   └── install-log.md
+│       └── tailscale.md
+├── side-business/
+└── tiny-gpt/</pre>
+      </div>
+    </section>
+
+    <section id="agents" class="band">
+      <div class="section-head">
+        <p class="kicker">AI assistants</p>
+        <h2>Bring any AI assistant. It&rsquo;s just files.</h2>
+        <p class="section-lede">Your workspace is a folder of Markdown files with an <code>AGENTS.md</code> that explains the format. Any assistant that can read and write files can plan, create and update tasks with you, and Taski turns the same files into a clean UI. No import, no sync, no plugin.</p>
+      </div>
+      <div class="flow" role="img" aria-label="An AI assistant and Taski both work on the same folder of Markdown files">
+        <div class="flow-node"><span class="flow-k">Your AI assistant</span><strong>Plans and writes tasks</strong><em>Claude, ChatGPT, Codex, Cursor&hellip;</em></div>
+        <div class="flow-arrow" aria-hidden="true">&#x21C4;</div>
+        <div class="flow-node flow-files"><span class="flow-k">Your folder</span><strong>Plain <code>.md</code> files</strong><em>and <code>AGENTS.md</code> with the rules</em></div>
+        <div class="flow-arrow" aria-hidden="true">&#x21C4;</div>
+        <div class="flow-node"><span class="flow-k">Taski</span><strong>Shows a clean UI</strong><em>tasks, next up, goals, health</em></div>
+      </div>
+      <div class="connect">
+        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span><h3>A folder on your computer</h3><p>Point Claude Code, Codex, Cursor or a desktop assistant&rsquo;s filesystem connector at the folder. It reads <code>AGENTS.md</code> and edits tasks like any other file.</p></div>
+        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 4h7l6 10.5-3.5 5.5H6L2.5 14.5z"/><path d="M8.5 4l6 10.5H2.5M15.5 4 9.5 14.5 6 20M14.5 14.5 18 20"/></svg></span><h3>Google Drive</h3><p>Keep the workspace in Drive and connect your assistant&rsquo;s Google Drive connector. It reads your projects and tasks; whether it can also edit them depends on the connector.</p></div>
+        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19a4.5 4.5 0 0 1-.7-8.95A6 6 0 0 1 17.8 9.5 4.75 4.75 0 0 1 17.5 19z"/></svg></span><h3>Any cloud file storage</h3><p>Dropbox, OneDrive, iCloud Drive or any folder that syncs. To Taski and to your assistant it is a normal folder, so you can pick up on any device.</p></div>
+        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg></span><h3>Taski MCP server</h3><p>Agents get task tools that check every value against your project and refuse stale writes, plus the same <code>whats_next</code> and <code>goal_review</code> answers you see.</p><pre class="snippet">python3 server.py --mcp --root ~/tasks</pre></div>
+      </div>
+    </section>
+
     <section id="use">
-      <h2>How to use Taski</h2>
+      <div class="section-head">
+        <p class="kicker">Get started</p>
+        <h2>Four ways to run Taski</h2>
+        <p class="section-lede">Pick one. They all open the same files, and you can switch any time.</p>
+      </div>
       <div class="ways">
         <div class="way">
           <span class="way-n">1</span>
@@ -273,8 +318,11 @@ status:</span> doing
       <p class="note"><strong>Private server safety:</strong> <code>server.py</code> has no login. It listens only on <code>127.0.0.1</code>, so reach a remote one through an SSH tunnel (<code>ssh -L 8000:127.0.0.1:8000 your-server</code>) or put it behind a reverse proxy with HTTPS and a password.</p>
     </section>
 
-    <section>
-      <h2>Keep your files wherever you like</h2>
+    <section id="storage" class="band">
+      <div class="section-head">
+        <p class="kicker">Storage</p>
+        <h2>Keep your files wherever you like</h2>
+      </div>
       <div class="grid">
         <div class="card"><h3>Google Drive</h3><p>Real Markdown files in a normal Drive folder. Sign in and edit from any browser.</p></div>
         <div class="card"><h3>Folder on your computer</h3><p>Open a local folder directly in Chrome or Edge. Works offline.</p></div>
@@ -284,7 +332,10 @@ status:</span> doing
     </section>
 
     <section id="privacy">
-      <h2>Private by design</h2>
+      <div class="section-head">
+        <p class="kicker">Privacy</p>
+        <h2>Private by design</h2>
+      </div>
       <div class="two">
         <div>
           <p>Taski is a single static HTML page with plain JavaScript. It runs entirely in your browser and has no backend of its own — there is no Taski server that could see, store or lose your tasks.</p>
@@ -301,12 +352,24 @@ status:</span> doing
       </div>
     </section>
 
-    <section>
-      <h2>Small on purpose</h2>
+    <section class="band">
+      <div class="section-head">
+        <p class="kicker">Philosophy</p>
+        <h2>Small on purpose</h2>
+      </div>
       <div class="grid">
         <div class="card"><h3>Readable, no dependencies</h3><p>Plain, commented JavaScript — never minified, even in the single-file download. Nothing to install.</p></div>
         <div class="card"><h3>Static and serverless</h3><p>Host it on GitHub Pages, any static web server, or just open it locally. Nothing to run in the cloud.</p></div>
-        <div class="card"><h3>Made for agents too</h3><p>An <code>AGENTS.md</code> explains the format, so AI tools can create and update tasks alongside you.</p></div>
+        <div class="card"><h3>No lock-in</h3><p>Stop using Taski any day: your projects stay plain Markdown that any editor opens.</p></div>
+      </div>
+    </section>
+
+    <section class="final">
+      <h2>Give every project a next step.</h2>
+      <p>Open Taski in your browser, or look around the demo workspace first.</p>
+      <div class="cta">
+        <a class="btn primary" href="app/">Open Taski</a>
+        <a class="btn" href="demo/">Try the demo</a>
       </div>
     </section>
 

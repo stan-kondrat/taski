@@ -743,3 +743,28 @@ figure.burnup figcaption p { margin: 4px 0 0; }
 .legend .key::before { content: ''; display: inline-block; width: 16px; margin-right: 4px; vertical-align: middle; border-top: 2.5px solid var(--ok); }
 .legend .key.target::before { border-top: 1.5px dashed var(--muted); }
 .legend .key.pace::before { border-top: 2px dotted var(--warn); }
+
+/* ---- goal panel: motivation factors, lever, check-in, goal log ---- */
+.goal-panel { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 12px 0; display: grid; gap: 10px; }
+.goal-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.goal-panel-head h3 { margin: 0; font-size: 15px; }
+.goal-panel .motivation strong { font-size: 18px; }
+.goal-panel .motivation .label { color: var(--muted); font-size: 12px; }
+.goal-panel .streak { font-size: 12px; font-weight: 600; color: #2f8a4c; }
+.factors { display: grid; gap: 4px; }
+.factor { display: grid; grid-template-columns: 84px minmax(60px, 160px) 56px 1fr; gap: 8px; align-items: center; font-size: 13px; padding: 1px 4px; border-radius: 4px; }
+.factor .label { color: var(--muted); }
+.factor .meter { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.factor .meter .fill { display: block; height: 100%; background: var(--accent); }
+.factor .value { font-variant-numeric: tabular-nums; }
+.factor.lever { background: var(--accent-soft); }
+.factor.lever .label { color: var(--accent); font-weight: 600; }
+.factor.lever .meter .fill { background: #c7891f; }
+.lever-hint { margin: 0; font-size: 13px; }
+.lever-hint .label, .check-in strong { font-weight: 600; }
+.check-in p { margin: 0 0 6px; }
+.check-in-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.check-in-form input { flex: 1 1 200px; min-width: 0; }
+.check-in-form.busy { opacity: .6; pointer-events: none; }
+.goal-log ul { margin: 6px 0 0; padding-left: 18px; }
+@media (max-width: 640px) { .factor { grid-template-columns: 76px 1fr 48px; } .factor > .muted { grid-column: 1 / -1; } }

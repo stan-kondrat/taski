@@ -36,7 +36,8 @@ const goals = Taski.goals;
  * @property {(task: import('../tasks.js').Task, text: string) => Promise<void>} saveTaskText
  * @property {(project: import('../projects.js').Project, title: string, singleFile: boolean, extra?: Partial<import('../tasks.js').Task> & {description?: string}) => Promise<void>} createTask
  * @property {(title: string, parent?: string) => Promise<void>} createProject
- * @property {(project: import('../projects.js').Project, fields: Record<string, string>) => Promise<void>} setProjectFields
+ * @property {(project: import('../projects.js').Project, fields: Record<string, string>, opts?: {note?: string, checkIn?: boolean}) => Promise<void>} setProjectFields
+ *   Goal changes (value, confidence, reward, milestone dates) also go to the README's goal log, with `note`.
  * @property {(path: string, text: string, rev: string) => Promise<void>} saveFile
  * @property {(task: import('../tasks.js').Task, key: string, value: string) => Promise<void>} setField
  * @property {(task: import('../tasks.js').Task, n: number, done: boolean) => Promise<void>} setCheck
@@ -610,6 +611,7 @@ function projectSettings(ctx, project, open) {
   const value = rating(project.value, ['nice to have', 'minor', 'useful', 'important', 'essential']);
   const confidence = rating(project.confidence, ['unlikely', 'doubtful', 'maybe', 'likely', 'sure']);
   const reward = input(fm.get('reward') || '', '20 paying users, about $180 a month');
+  const goalNote = input('', 'Why the goal or a date changed (optional)');
   // A project cannot sit under itself or under one of its own sub-projects.
   const tree = Taski.projects.projectTree(ctx.workspace.projects);
   const below = new Set();
@@ -651,7 +653,7 @@ function projectSettings(ctx, project, open) {
           confidence: confidence.value,
           reward: reward.value.replace(/\s+/g, ' '),
           efforts: splitList(efforts.value).join(', '),
-        });
+        }, { note: goalNote.value.replace(/\s+/g, ' ').trim() });
       } finally {
         form.classList.remove('busy');
       }
@@ -676,6 +678,8 @@ function projectSettings(ctx, project, open) {
   h('label', null, 'Confidence', confidence, h('span.hint', null, 'How sure you are that you can reach it.')),
   h('label.wide', null, 'Reward', reward,
     h('span.hint', null, 'What finishing gives you, in one line. Rewards of single milestones go in the README, under ## Milestones: "- MVP: waitlist open".')),
+  h('label.wide', null, 'Why it changed', goalNote,
+    h('span.hint', null, 'A change of value, confidence, reward or a milestone date is written to the README\'s ## Goal log with today\'s date and this note, so you can see how the goal moved.')),
   h('label.wide', null, 'Parent project', parent,
     h('span.hint', null, 'Where: make this a sub-project of another project. It keeps its own statuses, milestones and epics, and shows under the parent in the sidebar.')),
   ctx.storage.canWrite ? h('div.actions', null, h('button.primary', { type: 'submit' }, 'Save settings'),
@@ -1190,11 +1194,16 @@ function projectOverview(ctx, project, report, day, ui, about) {
   };
   drawMilestones();
   const open = project.tasks.filter((t) => isOpen(t, project)).length;
+  const reasonTitles = new Map(Taski.motivation.projectInsights(report.project, s, day, 100).map((i) => [i.id, i.title]));
+  const goalPanel = s.motivation || report.goal.log.length || report.goal.checkInDue
+    ? goals.goalPanel(s, report.goal, { checkIn: ctx.storage.canWrite ? checkInForm(ctx, project) : null, reasonTitles })
+    : null;
   return h('div.project-overview', null,
   h('section.panel.goals', null,
   h('div.goals-head', null, goals.healthBadge(s), h('span.muted.small.reason', null, s.healthReason),
     h('a.small.all-tasks', { href: projectHref(project.path, 'tasks', ui.scope) }, `All ${open} open task${open === 1 ? '' : 's'} →`)),
   goals.summaryStrip(s),
+  goalPanel,
   h('div.goal-cols', null,
     h('section.goal-col', null, h('h3', null, 'Next up'),
       goals.nextUpList(report.next.slice(0, 3), { hrefOf: taskHref, projectHrefOf: projectHref })),
@@ -1205,6 +1214,31 @@ function projectOverview(ctx, project, report, day, ui, about) {
     ? h('section.goal-milestones', null, h('h3', null, 'Milestones', h('span.muted.small.h-note', null, ' points done toward each, and what it unlocks')), questsBox, chartBox)
     : h('p.muted.small', null, 'Add milestones in Settings to see a goal chart: what is left, by when, and what it unlocks.')),
   about);
+}
+
+/**
+ * A goal check-in: confirm or change the confidence, with a note; written to the README's goal log.
+ * @param {ViewContext} ctx
+ * @param {import('../projects.js').Project} project
+ */
+function checkInForm(ctx, project) {
+  const names = ['unlikely', 'doubtful', 'maybe', 'likely', 'sure'];
+  const confidence = /** @type {HTMLSelectElement} */ (h('select', { 'aria-label': 'Confidence' },
+    h('option', { value: '', selected: !project.confidence }, 'confidence not set'),
+    SCALE.map((n, i) => h('option', { value: n, selected: project.confidence === i + 1 }, `confidence ${n} · ${names[i]}`))));
+  const note = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: 'How is it going? (optional)', 'aria-label': 'Check-in note' }));
+  const form = /** @type {HTMLFormElement} */ (h('form.check-in-form', {
+    onsubmit: async (/** @type {Event} */ e) => {
+      e.preventDefault();
+      form.classList.add('busy');
+      try {
+        await ctx.setProjectFields(project, { confidence: confidence.value }, { note: note.value.replace(/\s+/g, ' ').trim(), checkIn: true });
+      } finally {
+        form.classList.remove('busy');
+      }
+    },
+  }, confidence, note, h('button', { type: 'submit' }, 'Check in')));
+  return form;
 }
 
 /**
