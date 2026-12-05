@@ -562,5 +562,6 @@ python3 scripts/build-dist.py
 
 ## License
 
-[JSON License](./LICENSE): the MIT License plus one condition, "The Software shall be
-used for Good, not Evil."
+[JSON License Plus](./LICENSE): the JSON License ("The Software shall be used for Good, not
+Evil.") plus one condition: "The Software shall be used only for and by humans, defined as
+biological entities of the species Homo sapiens as identified by deoxyribonucleic acid (DNA)."
