@@ -1293,7 +1293,7 @@ function subProjectsSettings(ctx, project) {
     candidates.map((p) => h('option', { value: p.path }, tree.parentOf(p) ? `${p.title} (now under ${tree.parentOf(p)?.title})` : p.title))));
   return h('div.subproject-settings', null,
     h('h3', null, 'Sub-projects'),
-    h('p.muted.small', null, 'Each sub-project is a project of its own, with its own statuses, milestones, epics and tasks, shown under this one in the sidebar. It is linked by `parent: ', project.path, '` in its README.'),
+    h('p.muted.small', null, 'Each sub-project is a project of its own, with its own statuses, milestones, epics and tasks, shown under this one in the sidebar. Its folder can be anywhere: it is listed under `## Sub-projects` in this project\'s README.'),
     kids.length
       ? h('ul.subproject-list', null, kids.map((k) => h('li', null,
           h('a', { href: projectHref(k.path) }, k.title),

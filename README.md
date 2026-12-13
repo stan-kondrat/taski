@@ -70,7 +70,7 @@ agent can read and edit the same workspace. The agent gets the same limits as th
 
 | Tool | What it does |
 |------|--------------|
-| `list_projects` | The project folders the agent may use, each with its `parent` when it is a sub-project. |
+| `list_projects` | The projects the agent may use, each named by its folder path (`homelab/home-automation`), with its `parent` when it is a sub-project. |
 | `get_project` | A project's statuses, labels, priorities (highest first), effort sizes with points, goal (`value`, `confidence`, `reward`), milestones (with their reward) and epics with progress (done of total, in tasks and in points), and its `parent` project and `sub_projects`. |
 | `list_tasks` | Tasks with status, priority, effort and points, dates (`created`, `started`, `finished`, `due`), milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
 | `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, epic, tags and relations. |
@@ -107,15 +107,17 @@ claude mcp add taski -- python3 /path/to/server.py --mcp --root ~/Documents/task
 claude mcp add --transport http taski http://127.0.0.1:8000/mcp
 ```
 
-Limit an agent to some projects (top-level folders) with `--project`, repeated as needed:
+Limit an agent to some projects (their folder paths, such as `website` or `homelab/home-automation`) with `--project`, repeated as needed:
 
 ```bash
 python3 server.py --mcp --root ~/Documents/taski --project website --project app
 ```
 
 With HTTP, `--project` limits `/mcp` and the browser app served by the same process, and
-`/mcp/website` narrows one connection to a single project, so one server can give each agent
-its own project. Root files such as `AGENTS.md` stay readable (but read-only). To use the whole
+`/mcp/website` narrows one connection to a single project and its sub-projects (a nested one:
+`/mcp/homelab/home-automation`), so one server can give each agent its own project. A project
+limited this way reaches only its own folder and its sub-projects' folders: a sub-project cannot read its
+parent's other files. Root files such as `AGENTS.md` stay readable (but read-only). To use the whole
 workspace in the browser while an agent is limited, run a second server without `--project`
 on another port. This keeps an agent out of other
 projects; it is not a security boundary against anything else that can read your disk or
@@ -342,7 +344,7 @@ tags: kubernetes, raspberry-pi
   `milestone`: one of the project's milestones (below). `epic`: one of the project's epics (below).
 - `blocked-by`, `blocks`, `related`: relations to other tasks, comma-separated, as in Linear. A
   name is a task's file or folder name (`fix-login`), or `project/name` for another project's
-  task. Write a relation on either task and Taski shows it on both: `blocks: B` on A means the
+  task, with the project's folder path (`homelab/home-automation/zigbee-bridge`). Write a relation on either task and Taski shows it on both: `blocks: B` on A means the
   same as `blocked-by: A` on B. A task shows as blocked until its blockers are in a closed
   status. A task cannot block itself, directly or through other tasks.
 - The first `# Heading` is the title. Unknown fields and all other text are kept as they are.
@@ -392,15 +394,22 @@ parent: other-project
   each, and an epic can span several milestones. While a project is open, the left sidebar lists its
   epics (own and inherited) as blocks with a progress bar, between the project list and the
   milestones, as the filter; the task page, list and board show an epic as a chip.
-- `parent` makes the project a sub-project of the project in that folder (`parent: side-business`).
+- **Sub-projects** are listed in the parent's README under `## Sub-projects` (or `## Projects`),
+  one list item each, with a link relative to the README (`- [Home automation](./home-automation/)`,
+  `- [Mobile](../side-business-mobile/)`) or from the workspace root (`/homelab/home-automation/`).
+  The folder can be anywhere; a folder inside a project is not a sub-project unless it is listed.
+  A project is named by its folder path (`homelab/home-automation`). `parent: <folder path>` in the
+  sub-project's own README also works and wins over the lists.
   A sub-project is a full project: its own statuses, labels, priorities, milestones and epics,
   and its own tasks. It is listed under its parent in the sidebar, as a card with progress on the
   parent's project page, and with a `↳ parent` tag on the overview. Its address names the parents:
   `#/p/getpropertydone/product`, a task `#/t/getpropertydone/product/tasks/x.md`, and focusing it gives
-  `project=getpropertydone/product`; the files stay in the flat folder `product/`, and older addresses
-  with just `product/…` still open and are rewritten to this form. Everything to add or change
+  `project=getpropertydone/product`; the files stay in their folder `product/`, and older addresses
+  with just `product/…` still open and are rewritten to this form. A sub-project whose folder is
+  inside its parent's adds only the rest of its path (`#/p/homelab/home-automation`). Everything to add or change
   sub-projects is in the project's **Settings** tab: the **Parent project** picker, and a
-  **Sub-projects** block to add a new one, attach an existing project or detach one. A missing parent, or one that would make a cycle, is
+  **Sub-projects** block to add a new one, attach an existing project or detach one; they edit the
+  parents' `## Sub-projects` lists (and `parent`, where a README has it). A missing parent, or one that would make a cycle, is
   ignored and the project stays at the top level.
 - A sub-project can use its parents' milestones and epics as well as its own: a task there may
   say `milestone: M1` when the parent lists `M1` (the nearest list wins, and the pickers and

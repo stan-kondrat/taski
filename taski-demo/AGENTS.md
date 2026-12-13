@@ -39,7 +39,7 @@ A project README may set its own task statuses, labels, priorities, milestones a
 | `priorities`      | the project's priorities, highest first (default `high, normal, low`) |
 | `milestones`      | the project's milestones in order, each with an optional `(YYYY-MM-DD)` date |
 | `epics`           | the project's epics, comma-separated, no dates                  |
-| `parent`          | folder name of the project this one is a sub-project of         |
+| `parent`          | folder path of the project this one is a sub-project of (optional: a parent's `## Sub-projects` list says the same) |
 | `efforts`         | the project's effort sizes, smallest first, each `name=points` (default `S=1, M=3, L=5`) |
 | `value`           | how much the result matters, `1` to `5`                         |
 | `confidence`      | how sure you are to reach it, `1` to `5`                        |
@@ -82,16 +82,32 @@ add a milestone, add it to the project README first. The same goes for `epic` an
 for `priority` and `priorities`; a task may also have no priority, which ranks after all of them.
 
 A milestone says when (a delivery checkpoint), an epic says what (a theme or feature); a task has
-at most one of each. A sub-project is a normal project folder whose README says `parent: <folder>`;
-it keeps its own statuses, milestones and epics, and its tasks may also use the milestones and
-epics of its parent projects (the project's own lists are checked first, then each parent's).
+at most one of each. A sub-project is a normal project folder that its parent's README lists under
+`## Sub-projects` (or `## Projects`), one list item each, linked relative to the README (preferred)
+or from the workspace root with a leading `/`:
+
+```
+## Sub-projects
+
+- [Home automation](./home-automation/)
+- [Mobile app](../side-business-mobile/)
+```
+
+Its folder can be anywhere: inside the parent's folder, next to it, or deeper. A folder is not a
+sub-project just because it sits inside a project folder; only the list makes it one. A project
+is named by its folder path from the workspace root (`homelab/home-automation`). A README may
+also say `parent: <folder path>`, which wins over the list. A sub-project keeps its own statuses,
+milestones and epics, and its tasks may also use the milestones and epics of its parent projects
+(the project's own lists are checked first, then each parent's). A project's own tasks are only
+those in its own `tasks/` folder, never a sub-project's.
 
 The first `# Heading` is the title. Everything else is free Markdown. Checklists use
 `- [ ]` and `- [x]`.
 
 Task relations (`blocked-by`, `blocks`, `related`) name tasks by their file or folder name
 (`fix-login` for `tasks/fix-login.md` or `tasks/fix-login/README.md`), or `project/name` for
-a task in another project. Write a relation on one task only: Taski shows it on both, so
+a task in another project, with the project's folder path (`homelab/k3s-cluster`,
+`homelab/home-automation/zigbee-bridge`). Write a relation on one task only: Taski shows it on both, so
 `A: blocks: B` and `B: blocked-by: A` mean the same. A task is blocked while any task that
 blocks it is not in a closed status. Do not add a task as its own blocker or create cycles.
 

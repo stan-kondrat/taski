@@ -4,8 +4,8 @@
 (function (Taski) {
 'use strict';
 
-const { appendToSection, getTitle, parseFrontmatter, sectionLinks, setField, slugify } = Taski.markdown;
-const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
+const { appendToSection, getTitle, parseFrontmatter, removeSectionItems, sectionItems, sectionLinks, setField, slugify } = Taski.markdown;
+const { basename, dirname, join, normalize, relativeLink, resolveRelative } = Taski.path;
 const { ForbiddenError, NotFoundError } = Taski.storage;
 const { linkRelations, loadTask, epicsFrom, goalLog, goalLogLine, milestoneRewards, milestonesFrom, splitList, taskComparator, today, workflowFrom } = Taski.tasks;
 
@@ -26,7 +26,9 @@ const { linkRelations, loadTask, epicsFrom, goalLog, goalLogLine, milestoneRewar
  * @property {string[]} labels    Labels from the README's `labels` field, then the ones tasks use.
  * @property {import('./tasks.js').Milestone[]} milestones  From the README's `milestones` field, then the ones tasks use.
  * @property {import('./tasks.js').Epic[]} epics  From the README's `epics` field, then the ones tasks use.
- * @property {string} parent       Folder of the parent project (README `parent`), or empty for a top-level project.
+ * @property {string} parent       Folder of the parent project: README `parent`, else the project whose README lists
+ *   this one under `## Sub-projects` (or `## Projects`); empty for a top-level project.
+ * @property {string[]} [listedBy]  Projects whose README lists this one as a sub-project; set by `loadWorkspace`.
  * @property {number} value        How much the result matters, 1 to 5 (README `value`), or 0 when not set.
  * @property {number} confidence   How sure you are to reach it, 1 to 5 (README `confidence`), or 0 when not set.
  * @property {string} reward       What finishing gives you (README `reward`), or empty.
@@ -100,14 +102,47 @@ async function tryList(storage, path) {
 }
 
 /**
- * Turn a manifest link into a folder: `./proj/` and `./proj/README.md` both mean `proj`.
+ * Turn a manifest link into a folder: `./proj/` and `./proj/README.md` both mean `proj`. A link starting
+ * with `/` is from the workspace root (`/workshop/cnc/`).
  * @param {string} fromFile
  * @param {string} href
  */
 function linkedFolder(fromFile, href) {
-  const p = resolveRelative(fromFile, href);
+  let p = null;
+  if (/^\/(?!\/)/.test(href)) {
+    try {
+      p = normalize(decodeURIComponent(href.split('#')[0].split('?')[0]));
+    } catch {
+      return null;
+    }
+  } else {
+    p = resolveRelative(fromFile, href);
+  }
   if (p === null) return null;
-  return /\.md$/i.test(p) ? dirname(p) : p;
+  return (/\.md$/i.test(p) ? dirname(p) : p) || null;
+}
+
+/** The headings a project README lists its sub-projects under. */
+const SUB_PROJECT_HEADINGS = ['Sub-projects', 'Projects'];
+
+/**
+ * The folders a project README lists as its sub-projects: the first link of each list item under
+ * `## Sub-projects` or `## Projects`, relative to the README or (`/…`) to the workspace root, in any folder.
+ * Links into a `tasks/` folder are left out. The Python twin is sub_project_links and project_parents in server.py.
+ * @param {Project} project
+ * @returns {string[]}
+ */
+function subProjectFolders(project) {
+  if (!project.readme) return [];
+  const out = [];
+  for (const heading of SUB_PROJECT_HEADINGS) {
+    for (const item of sectionItems(project.readme.text, heading)) {
+      const m = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(item);
+      const folder = m ? linkedFolder(project.readmePath, m[1]) : null;
+      if (folder && folder !== project.path && !folder.split('/').includes('tasks') && !out.includes(folder)) out.push(folder);
+    }
+  }
+  return out;
 }
 
 /** A 1 to 5 rating from the frontmatter, or 0 for none or anything else. @param {string | undefined} value */
@@ -243,15 +278,53 @@ async function loadWorkspace(storage) {
   }
 
   // A server started with --project refuses the other projects the root README links to: leave them out.
-  const loadedProjects = await Promise.all(
-    [...folders].map((f) =>
+  const load = (/** @type {string[]} */ paths) => Promise.all(
+    paths.map((f) =>
       loadProject(storage, f).catch((e) => {
         if (e instanceof ForbiddenError) return null;
         throw e;
       }),
     ),
   );
-  const projects = /** @type {Project[]} */ (loadedProjects.filter(Boolean));
+  /** @type {Project[]} */
+  const projects = [];
+  /** @type {Map<string, string[]>} */
+  const listers = new Map();
+  // Sub-projects a project README lists, wherever their folders are, at any depth.
+  for (let batch = [...folders]; batch.length;) {
+    const loaded = /** @type {Project[]} */ ((await load(batch)).filter(Boolean));
+    projects.push(...loaded);
+    batch = [];
+    for (const p of loaded) {
+      for (const f of subProjectFolders(p)) {
+        if (!listers.has(f)) listers.set(f, []);
+        /** @type {string[]} */ (listers.get(f)).push(p.path);
+        if (!folders.has(f)) {
+          folders.add(f);
+          batch.push(f);
+        }
+      }
+    }
+  }
+  // Parent: the README's `parent`, else the first project listing it that does not sit below it.
+  const parents = new Map(projects.filter((p) => p.parent).map((p) => [p.path, p.parent]));
+  for (const p of projects) {
+    p.listedBy = (listers.get(p.path) || []).slice().sort();
+    if (p.parent) continue;
+    for (const lister of p.listedBy) {
+      const seen = new Set([p.path]);
+      let up = lister;
+      while (up && !seen.has(up)) {
+        seen.add(up);
+        up = parents.get(up) || '';
+      }
+      if (up !== p.path) {
+        p.parent = lister;
+        parents.set(p.path, lister);
+        break;
+      }
+    }
+  }
   for (const p of projects) {
     if (!p.readme && !p.tasks.length) warnings.push(`Linked project has no README.md or tasks: ${p.path}`);
   }
@@ -267,8 +340,8 @@ async function loadWorkspace(storage) {
 }
 
 /**
- * Create a project folder with a README and an empty `tasks/` folder, and
- * link it from the workspace README.
+ * Create a project folder with a README and an empty `tasks/` folder, and link it from the
+ * workspace README, or for a sub-project from its parent's README (`## Sub-projects`).
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Workspace} workspace
  * @param {string} title
@@ -281,8 +354,13 @@ async function createProject(storage, workspace, title, parent = '') {
   for (let n = 2; taken.has(slug) || (await tryRead(storage, join(slug, 'README.md'))); n++) slug = `${base}-${n}`;
   await storage.mkdir(join(slug, 'tasks'));
   const readmePath = join(slug, 'README.md');
-  const text = ['---', 'type: project', 'status: active', ...(parent ? [`parent: ${parent}`] : []), '---', '', `# ${title}`, '', '## Tasks', '', ''].join('\n');
+  const text = ['---', 'type: project', 'status: active', '---', '', `# ${title}`, '', '## Tasks', '', ''].join('\n');
   await storage.write(readmePath, text, { create: true });
+  const owner = parent ? workspace.projects.find((p) => p.path === parent) : null;
+  if (owner) {
+    await listSubProject(storage, owner, slug, title);
+    return slug;
+  }
 
   const link = `- [${title.replace(/[[\]]/g, '')}](${relativeLink('README.md', slug)}/)`;
   if (workspace.readme) {
@@ -326,16 +404,80 @@ function goalLogLines(before, fields, { note = '', checkIn = false, day = today(
 }
 
 /**
+ * Add a link to `folder` to a project README's sub-project list: its `## Projects` section when it
+ * has one, else `## Sub-projects`. The link is relative to the README.
+ * @param {import('./storage/storage.js').Storage} storage
+ * @param {Project} owner
+ * @param {string} folder
+ * @param {string} title
+ */
+async function listSubProject(storage, owner, folder, title) {
+  const text = owner.readme
+    ? owner.readme.text
+    : ['---', 'type: project', 'status: active', '---', '', `# ${owner.title}`, ''].join('\n');
+  const heading = owner.readme && sectionLinks(owner.readme.text, 'Projects').length ? 'Projects' : 'Sub-projects';
+  const link = `- [${title.replace(/[[\]]/g, '')}](${relativeLink(owner.readmePath, folder)}/)`;
+  await storage.write(owner.readmePath, appendToSection(text, heading, link), owner.readme ? { rev: owner.readme.rev } : { create: true });
+}
+
+/**
+ * Move a project under another one, or (`parent` empty) to the top: drop it from the sub-project lists
+ * of the projects that list it, and add it to the new parent's. A project in a nested folder that ends up
+ * at the top is linked from the workspace README, so it is still found. Its own README is not touched.
+ * @param {import('./storage/storage.js').Storage} storage
+ * @param {Workspace} workspace
+ * @param {Project} project
+ * @param {string} parent
+ */
+async function relinkSubProject(storage, workspace, project, parent) {
+  const listedBy = project.listedBy || [];
+  for (const owner of workspace.projects.filter((p) => listedBy.includes(p.path) && p.path !== parent)) {
+    if (!owner.readme) continue;
+    const picks = (/** @type {string} */ item) => {
+      const m = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(item);
+      return !!m && linkedFolder(owner.readmePath, m[1]) === project.path;
+    };
+    let text = owner.readme.text;
+    for (const heading of SUB_PROJECT_HEADINGS) text = removeSectionItems(text, heading, picks);
+    if (text !== owner.readme.text) await storage.write(owner.readmePath, text, { rev: owner.readme.rev });
+  }
+  const target = parent ? workspace.projects.find((p) => p.path === parent) : null;
+  if (target && !listedBy.includes(parent)) await listSubProject(storage, target, project.path, project.title);
+  if (!parent && project.path.includes('/')) {
+    const root = workspace.readme;
+    const linked = root && sectionLinks(root.text, 'Projects').some((l) => linkedFolder('README.md', l.href) === project.path);
+    const link = `- [${project.title.replace(/[[\]]/g, '')}](${relativeLink('README.md', project.path)}/)`;
+    if (root && !linked) await storage.write('README.md', appendToSection(root.text, 'Projects', link), { rev: root.rev });
+    if (!root) await storage.write('README.md', ['---', 'type: workspace', '---', '', '# Taski', '', '## Projects', '', link, ''].join('\n'), { create: true });
+  }
+}
+
+/**
  * Set fields in the project README (an empty value removes the field),
  * creating the README if the project has none yet. One write for all fields.
  * Changes to the goal (value, confidence, reward, milestone dates) are also written to its
  * `## Goal log`, with `note`; `checkIn` logs a check-in even when nothing changed.
+ * With `workspace`, a new `parent` also moves the project in the sub-project lists (see relinkSubProject);
+ * the README's own `parent` field is then only kept in step where it already has one.
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Project} project
  * @param {Record<string, string>} fields
- * @param {{note?: string, checkIn?: boolean}} [opts]
+ * @param {{note?: string, checkIn?: boolean, workspace?: Workspace}} [opts]
  */
 async function setProjectFields(storage, project, fields, opts = {}) {
+  const { workspace } = opts;
+  if (workspace && 'parent' in fields) {
+    const { parent: wanted, ...rest } = fields;
+    const parent = wanted.trim().replace(/^\/+|\/+$/g, '');
+    const hasField = !!project.readme && parseFrontmatter(project.readme.text).fields.has('parent');
+    if (parent === project.parent) {
+      await setProjectFields(storage, project, rest, { ...opts, workspace: undefined });
+      return;
+    }
+    await setProjectFields(storage, project, hasField ? { ...rest, parent } : rest, { ...opts, workspace: undefined });
+    await relinkSubProject(storage, workspace, project, parent);
+    return;
+  }
   let text = project.readme
     ? project.readme.text
     : ['---', 'type: project', 'status: active', '---', '', `# ${project.title}`, '', '## Tasks', ''].join('\n');
@@ -441,5 +583,5 @@ function groupTasks(project, key, name) {
   ];
 }
 
-Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields, goalLogLines, projectTree, linkInheritance, milestonesOf, epicsOf, groupTasks };
+Taski.projects = { loadProject, loadWorkspace, createProject, setProjectFields, subProjectFolders, linkedFolder, goalLogLines, projectTree, linkInheritance, milestonesOf, epicsOf, groupTasks };
 })(window.Taski = window.Taski || {});

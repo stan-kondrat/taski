@@ -669,6 +669,76 @@
       }
     });
 
+    test('sub-projects listed in a README, in any folder and at any depth', async () => {
+      const s = memStorage({
+        'README.md': '# WS\n\n## Projects\n\n- [Workshop](./workshop/)\n',
+        'workshop/README.md': '---\ntype: project\nmilestones: v1\n---\n# Workshop\n\n## Projects\n\nSee [a task](./tasks/bench.md).\n\n- [RC airplane](./rc-airplane/README.md)\n- [Boat](../hobby/boat/)\n- [Shop](https://example.com/shop/)\n',
+        'workshop/tasks/bench.md': '---\nmilestone: v1\n---\n# Bench\n',
+        'workshop/rc-airplane/README.md': '---\ntype: project\n---\n# RC airplane\n\n## Sub-projects\n\n- [ESC](/workshop/rc-airplane/esc/)\n',
+        'workshop/rc-airplane/tasks/esc-setup.md': '---\nstatus: done\nmilestone: v1\n---\n# ESC setup\n',
+        'workshop/rc-airplane/esc/README.md': '---\ntype: project\n---\n# ESC\n',
+        'workshop/rc-airplane/esc/tasks/solder.md': '---\nblocked-by: workshop/rc-airplane/esc-setup\n---\n# Solder\n',
+        'workshop/stray/README.md': '---\ntype: project\n---\n# Stray\n',
+        'workshop/stray/tasks/x.md': '# X\n',
+        'hobby/boat/README.md': '---\ntype: project\n---\n# Boat\n',
+        'hobby/boat/tasks/hull.md': '---\nmilestone: v1\n---\n# Hull\n',
+      });
+      const ws = await loadWorkspace(s);
+      const by = (path) => ws.projects.find((p) => p.path === path);
+      eq(ws.projects.map((p) => `${p.path}<${p.parent}`).sort(),
+        ['hobby/boat<workshop', 'workshop/rc-airplane/esc<workshop/rc-airplane', 'workshop/rc-airplane<workshop', 'workshop<']);
+      eq(by('workshop').tasks.map((t) => t.title), ['Bench']);
+      eq(by('workshop/rc-airplane').listedBy, ['workshop']);
+      const solder = by('workshop/rc-airplane/esc').tasks[0];
+      eq([solder.relations.blockedBy.map((r) => r.path), solder.relations.missing], [['workshop/rc-airplane/tasks/esc-setup.md'], []]);
+      const tree = Taski.projects.projectTree(ws.projects);
+      eq(tree.children(by('workshop')).map((p) => p.path).sort(), ['hobby/boat', 'workshop/rc-airplane']);
+      eq(Taski.projects.groupTasks(by('workshop'), 'milestone', 'v1').map((x) => x.task.title).sort(), ['Bench', 'ESC setup', 'Hull']);
+      // a `parent` field wins over a list; a list entry below the project itself is ignored
+      s.files.set('hobby/boat/README.md', '---\ntype: project\nparent: elsewhere\n---\n# Boat\n');
+      s.files.set('workshop/rc-airplane/esc/README.md', '---\ntype: project\n---\n# ESC\n\n## Sub-projects\n\n- [Up](../)\n');
+      const again = await loadWorkspace(s);
+      eq(again.projects.map((p) => `${p.path}<${p.parent}`).sort(),
+        ['hobby/boat<elsewhere', 'workshop/rc-airplane/esc<workshop/rc-airplane', 'workshop/rc-airplane<workshop', 'workshop<']);
+      eq(Taski.projects.linkedFolder('a/README.md', '/x/y/README.md'), 'x/y');
+      eq(Taski.projects.linkedFolder('a/README.md', '../../x/'), null);
+    });
+
+    test('creating, moving and detaching sub-projects edits the parents\' lists', async () => {
+      const s = memStorage({
+        'README.md': '# WS\n\n## Projects\n\n- [Workshop](./workshop/)\n- [Home](./home/)\n',
+        'workshop/README.md': '---\ntype: project\n---\n# Workshop\n\n## Projects\n\n- [CNC](./cnc/)\n- [Boat](./boat/README.md)\n\n## Tasks\n',
+        'workshop/cnc/README.md': '---\ntype: project\n---\n# CNC\n',
+        'workshop/cnc/tasks/a.md': '# A\n',
+        'workshop/boat/README.md': '---\ntype: project\nparent: workshop\n---\n# Boat\n',
+        'home/README.md': '---\ntype: project\n---\n# Home\n',
+      });
+      const P = Taski.projects;
+      let ws = await loadWorkspace(s);
+      const by = (path) => ws.projects.find((p) => p.path === path);
+      // a new sub-project is listed in its parent's README, with no `parent` field
+      eq(await P.createProject(s, ws, 'Laser', 'home'), 'laser');
+      eq(s.files.get('laser/README.md').includes('parent:'), false);
+      ok(s.files.get('home/README.md').endsWith('## Sub-projects\n\n- [Laser](../laser/)\n'), s.files.get('home/README.md'));
+      ws = await loadWorkspace(s);
+      eq(by('laser').parent, 'home');
+      // move CNC to Home: out of Workshop's list, into Home's
+      await P.setProjectFields(s, by('workshop/cnc'), { parent: 'home' }, { workspace: ws });
+      ok(!s.files.get('workshop/README.md').includes('CNC'), s.files.get('workshop/README.md'));
+      ok(s.files.get('home/README.md').includes('- [CNC](../workshop/cnc/)'), s.files.get('home/README.md'));
+      eq(s.files.get('workshop/cnc/README.md'), '---\ntype: project\n---\n# CNC\n');
+      ws = await loadWorkspace(s);
+      eq(by('workshop/cnc').parent, 'home');
+      // detach Boat: its field goes, Workshop's list loses it, the workspace README links its nested folder
+      await P.setProjectFields(s, by('workshop/boat'), { parent: '' }, { workspace: ws });
+      eq(s.files.get('workshop/boat/README.md'), '---\ntype: project\n---\n# Boat\n');
+      ok(!s.files.get('workshop/README.md').includes('Boat'), s.files.get('workshop/README.md'));
+      ok(s.files.get('README.md').includes('- [Boat](./workshop/boat/)'), s.files.get('README.md'));
+      ws = await loadWorkspace(s);
+      eq(by('workshop/boat').parent, '');
+      eq(Taski.markdown.removeSectionItems('# T\n\n## L\n\n- a\n- b\n\n## M\n\n- a\n', 'L', (i) => i === 'a'), '# T\n\n## L\n\n- b\n\n## M\n\n- a\n');
+    });
+
     test('relations: either task records one, both show it', async () => {
       const s = memStorage({
         'README.md': '# WS\n\n## Projects\n\n- [P](./p/)\n- [Q](./q/)\n',

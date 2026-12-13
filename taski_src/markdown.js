@@ -200,6 +200,23 @@ function appendToSection(text, heading, line) {
 }
 
 /**
+ * Remove the top-level list items of a `## heading` section that `drop` picks (by their text).
+ * @param {string} text
+ * @param {string} heading
+ * @param {(item: string) => boolean} drop
+ */
+function removeSectionItems(text, heading, drop) {
+  const lines = splitLines(text);
+  const range = sectionRange(lines, heading);
+  if (!range) return text;
+  for (let i = range[1] - 1; i >= range[0]; i--) {
+    const m = /^[-*+]\s+(.+?)\s*$/.exec(lines[i]);
+    if (m && drop(m[1])) lines.splice(i, 1);
+  }
+  return lines.join(eolOf(text));
+}
+
+/**
  * Text without a `## heading` section, for display only. Sections holding
  * checkboxes are kept so checkbox numbering still matches `setCheckbox`.
  * @param {string} text
@@ -420,5 +437,5 @@ function slugify(title) {
     .slice(0, 60) || 'untitled';
 }
 
-Taski.markdown = { parseFrontmatter, setField, getTitle, sectionLinks, sectionItems, appendToSection, withoutSection, checklist, setCheckbox, escapeHtml, renderMarkdown, slugify };
+Taski.markdown = { parseFrontmatter, setField, getTitle, sectionLinks, sectionItems, appendToSection, removeSectionItems, withoutSection, checklist, setCheckbox, escapeHtml, renderMarkdown, slugify };
 })(window.Taski = window.Taski || {});

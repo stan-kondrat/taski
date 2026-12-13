@@ -25,7 +25,7 @@ MCP (Model Context Protocol) for AI agents, over the same workspace:
     python3 server.py --mcp   stdio instead of HTTP (the agent starts the process)
 `--allow-host HOST` (repeatable) accepts that Host name on /mcp when the server is
 reached by a LAN IP or DNS name (the default accepts only loopback names).
-`--project NAME` (repeatable) limits MCP and the browser API to those top-level project
+`--project NAME` (repeatable) limits MCP and the browser API to those project
 folders; root files stay readable. Tools, in layers (`--tools` or `/mcp?tools=` picks some):
     records  list_projects, get_project, list_tasks, create_task, update_task
     insight  whats_next, review_project, goal_review (the motivation engine, read-only)
@@ -161,45 +161,120 @@ SINCE_MARGIN_NS = 2_000_000_000
 class Workspace:
     def __init__(self, root, projects=None):
         self.root = os.path.realpath(root)
-        # None = the whole workspace; otherwise only these top-level folders
-        self.projects = None if projects is None else tuple(projects)
+        # None = the whole workspace; otherwise only these project folders (workspace paths, e.g. `workshop/cnc`)
+        self.projects = None if projects is None else tuple(p.replace("\\", "/").strip("/") for p in projects)
+
+    def allows(self, rel):
+        """Whether a workspace path is an allowed project folder or inside one."""
+        return self.projects is None or any(rel == p or rel.startswith(p + "/") for p in self.projects)
+
+    def rel_of(self, full):
+        """The workspace path of a real path inside the root ("" for the root)."""
+        return full[len(self.root):].strip(os.sep).replace(os.sep, "/")
 
     def narrowed(self, project):
         """The same workspace limited to one project (which must already be allowed) and its sub-projects."""
-        if self.projects is not None and project not in self.projects:
+        project = (project or "").replace("\\", "/").strip("/")
+        if self.projects is not None and not self.allows(project):
             raise ApiError(HTTPStatus.FORBIDDEN, "project not allowed: %s" % project)
-        if not project or project.startswith(".") or "/" in project or "\\" in project \
-                or not os.path.isdir(os.path.join(self.root, project)):
+        if not project or any(p in ("", "..") or p.startswith(".") for p in project.split("/")):
             raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s" % project)
-        return Workspace(self.root, [project] + self.sub_projects(project))
+        known = Workspace(self.root).project_parents()
+        if project not in known:
+            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s" % project)
+        return Workspace(self.root, [project] + self.sub_projects(project, known))
 
-    def sub_projects(self, project):
-        """The allowed projects below `project` (their README says `parent: <folder>`), at any depth, nearest first."""
-        parents = {}
-        try:
-            names = sorted(os.listdir(self.root))
-        except OSError:
-            return []
-        for name in names:
-            if name.startswith(".") or (self.projects is not None and name not in self.projects):
-                continue
-            try:
-                full, _ = self.resolve(name + "/README.md")  # keeps to the root and the allowed projects, symlinks included
-                with open(full, "rb") as f:
-                    fields, _ = frontmatter(f.read(65536).decode("utf-8", "replace"))
-            except (ApiError, OSError):
-                continue
-            parent = (fields.get("parent") or "").strip().strip("/")
-            if parent:
-                parents[name] = parent
+    def sub_projects(self, project, parents=None):
+        """The allowed projects below `project` (listed in its README or naming it in `parent`), at any depth, nearest first."""
+        parents = Workspace(self.root).project_parents() if parents is None else parents
         found, queue = [], [project]
         while queue:
             current = queue.pop(0)
             for name in sorted(n for n, p in parents.items() if p == current):
-                if name != project and name not in found:
+                if name != project and name not in found and self.allows(name):
                     found.append(name)
                     queue.append(name)
         return found
+
+    def folder(self, rel):
+        """The real path of a workspace folder inside the root (symlinks included), or None."""
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if not parts or any(p == ".." or p.startswith(".") for p in parts):
+            return None
+        full = os.path.realpath(os.path.join(self.root, *parts))
+        if not full.startswith(self.root + os.sep) or not os.path.isdir(full):
+            return None
+        return full
+
+    def readme_text(self, rel):
+        """A folder's README.md as text, "" when there is none. Read past the scope: only for finding projects."""
+        full = self.folder(rel) if rel else self.root
+        if full is None:
+            return ""
+        readme = os.path.realpath(os.path.join(full, "README.md"))
+        if not readme.startswith(self.root + os.sep) or not os.path.isfile(readme):
+            return ""
+        try:
+            with open(readme, "rb") as f:
+                return f.read(MAX_BODY).decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def project_parents(self):
+        """Every project this workspace may see, with its parent: {path: parent or ""}, sorted by path.
+
+        Projects are the top-level folders, the folders the root README links under `## Projects`, and, at any
+        depth and in any folder, the ones a project README lists under `## Sub-projects` (or `## Projects`).
+        The parent is the README's `parent:`, else the project that lists it. The Python twin of loadWorkspace."""
+        fields, texts, listers, queue = {}, {}, {}, []
+
+        def add(path, lister=None):
+            if path in fields:
+                if lister and lister not in listers[path]:
+                    listers[path].append(lister)
+                return
+            if not path or self.folder(path) is None:
+                return
+            texts[path] = self.readme_text(path)
+            fields[path] = frontmatter(texts[path])[0]
+            listers[path] = [lister] if lister else []
+            queue.append(path)
+
+        for href in section_links(self.readme_text(""), "Projects"):
+            add(linked_folder("", href) or "")
+        try:
+            names = sorted(os.listdir(self.root))
+        except OSError:
+            names = []
+        for name in names:
+            if not name.startswith("."):
+                add(name)
+        for name in self.projects or ():
+            add(name)
+        while queue:
+            path = queue.pop(0)
+            for heading in SUB_PROJECT_HEADINGS:
+                for href in sub_project_links(texts[path], heading):
+                    target = linked_folder(path, href)
+                    if target and target != path and "tasks" not in target.split("/"):
+                        add(target, path)
+        parents = {}
+        for path in fields:
+            parent = (fields[path].get("parent") or "").strip().strip("/")
+            if parent:
+                parents[path] = parent
+        for path in fields:
+            if path in parents:
+                continue
+            for lister in sorted(listers[path]):
+                up, seen = lister, {path}
+                while up and up not in seen:  # a lister below this project would make a cycle
+                    seen.add(up)
+                    up = parents.get(up, "")
+                if up != path:
+                    parents[path] = lister
+                    break
+        return {path: parents.get(path, "") for path in sorted(fields) if self.allows(path)}
 
     def resolve(self, rel):
         """Map a workspace path to a real path inside the root, or raise."""
@@ -216,27 +291,26 @@ class Workspace:
         self.check_scope(full)
         return full, "/".join(parts)
 
-    def project_of(self, full):
-        """Top-level folder name a real path lives in, plus its depth below the root."""
-        parts = full[len(self.root):].strip(os.sep).split(os.sep)
-        return parts[0], len(parts)
-
     def check_scope(self, full):
         # Checked on the real path, so a symlink into another project is caught too.
         if self.projects is None or full == self.root:
             return
-        top, depth = self.project_of(full)
-        if top in self.projects:
+        rel = self.rel_of(full)
+        if self.allows(rel):
             return
-        if depth == 1 and not os.path.isdir(full):
+        if os.path.isdir(full):
+            if any(p.startswith(rel + "/") for p in self.projects):
+                return  # a folder on the way to an allowed project: listed, showing only that way
+        elif "/" not in rel:
             return  # root-level files (AGENTS.md, README.md) stay readable
         raise ApiError(HTTPStatus.FORBIDDEN, "path is outside the allowed projects")
 
     def require_project(self, full):
-        """Changes are only allowed inside an allowed project, never to the project folder itself."""
+        """Changes are only allowed inside an allowed project, never to a project folder itself."""
         if self.projects is None:
             return
-        if full == self.root or self.project_of(full)[0] not in self.projects or self.project_of(full)[1] < 2:
+        rel = "" if full == self.root else self.rel_of(full)
+        if not rel or not self.allows(rel) or rel in self.projects:
             raise ApiError(HTTPStatus.FORBIDDEN, "changes are limited to files inside the allowed projects")
 
     def writable(self, full):
@@ -259,11 +333,15 @@ class Workspace:
         for entry in sorted(os.scandir(full), key=lambda e: e.name):
             if entry.name.startswith("."):
                 continue
-            if self.projects is not None and full == self.root and entry.is_dir() and entry.name not in self.projects:
-                continue
+            path = (rel + "/" if rel else "") + entry.name
+            if self.projects is not None:
+                try:
+                    self.resolve(path)  # other projects, and files on the way to an allowed project, stay hidden
+                except ApiError:
+                    continue
             item = {
                 "name": entry.name,
-                "path": (rel + "/" if rel else "") + entry.name,
+                "path": path,
                 "kind": "dir" if entry.is_dir() else "file",
             }
             if item["kind"] == "file":
@@ -822,6 +900,59 @@ def section_items(text, heading):
         if item:
             out.append(item.group(1))
     return out
+
+
+SUB_PROJECT_HEADINGS = ("Sub-projects", "Projects")
+LINK_RE = re.compile(r'\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+
+
+def section_links(text, heading):
+    """Targets of the Markdown links inside a `## heading` section (sectionLinks in markdown.js)."""
+    lines = split_lines(text)
+    want = heading.strip().lower()
+    inside, out = False, []
+    for i in prose_indexes(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", lines[i])
+        if m:
+            if inside and len(m.group(1)) <= 2:
+                break
+            if not inside and len(m.group(1)) == 2 and m.group(2).lower() == want:
+                inside = True
+            continue
+        if inside:
+            out += [link.group(2) for link in LINK_RE.finditer(lines[i])]
+    return out
+
+
+def sub_project_links(text, heading):
+    """The first link of each list item in a project README's `## heading` section (subProjectLinks in projects.js)."""
+    out = []
+    for item in section_items(text, heading):
+        link = LINK_RE.search(item)
+        if link:
+            out.append(link.group(2))
+    return out
+
+
+def linked_folder(from_dir, href):
+    """The workspace path of the folder a link names, relative to the folder `from_dir` or, starting with `/`,
+    to the workspace root. A link to a Markdown file names its folder. None for URLs and paths outside the root."""
+    if re.match(r"^[a-z][\w+.-]*:", href, re.I) or href.startswith("#") or href.startswith("//"):
+        return None
+    clean = unquote(href.split("#")[0].split("?")[0])
+    parts = [] if clean.startswith("/") or not from_dir else from_dir.split("/")
+    for part in clean.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(part)
+    if parts and parts[-1].lower().endswith(".md"):
+        parts.pop()
+    return "/".join(parts) or None
 
 
 def milestone_rewards(text):
@@ -1501,7 +1632,7 @@ def _tool(name, title, description, properties, required, read_only=False, destr
 
 
 _PATH = {"type": "string", "description": "Path relative to the workspace root, e.g. my-project/tasks/fix-bug.md"}
-_PROJECT = {"type": "string", "description": "Project folder name, as listed by list_projects"}
+_PROJECT = {"type": "string", "description": "Project path, as listed by list_projects (a sub-project may be nested: `workshop/cnc`)"}
 _REVISION = {"type": "string", "description": "The revision returned by read_file or an earlier write"}
 _TODAY = {"type": "string", "description": "Optional YYYY-MM-DD to compute as of (default: today)"}
 _DRY_RUN = {"type": "boolean", "description": "true: check the change and return it without writing anything"}
@@ -1517,7 +1648,7 @@ _TASK_PROPS = {
     "tags": {"type": "array", "items": {"type": "string"}, "description": "The task's labels"},
     "blocked_by": {"type": "array", "items": {"type": "string"},
                    "description": "Tasks that must finish before this one: each a task's file or folder name in this project, "
-                                  "or project/name. Replaces the names written on this task (the entries marked declared_here "
+                                  "or project/name with the project's path (`workshop/cnc/spindle`). Replaces the names written on this task (the entries marked declared_here "
                                   "in list_tasks); relations written on other tasks stay."},
     "blocks": {"type": "array", "items": {"type": "string"},
                "description": "Tasks that wait for this one. Same names as blocked_by."},
@@ -1540,8 +1671,8 @@ _TASK_OUT = {
 }
 MCP_TOOLS = [
     _tool("list_projects", "List projects",
-          "List the project folders you can use, each with its `parent` project when it is a sub-project "
-          "(null for a top-level project). Call this first.", {}, [], read_only=True, idempotent=True,
+          "List the projects you can use, each named by its folder path, with its `parent` project when it is a "
+          "sub-project (null for a top-level project). Call this first.", {}, [], read_only=True, idempotent=True,
           output={"projects": {"type": "array", "items": {"type": "object"}}}),
     _tool("get_project", "Get project overview",
           "A project's workflow and plan: its statuses (in board order, with which are active and "
@@ -1626,7 +1757,7 @@ MCP_TOOLS = [
           "week's wins, the next milestone and its forecast, milestones reached in the last 7 days, whether a goal "
           "check-in is due and why (the goal rules that fire; after a check-in none is due for 7 days), and the goal log "
           "(newest first).",
-          {"project": dict(_PROJECT, description="Project folder name; leave out for every active project"), "today": _TODAY},
+          {"project": dict(_PROJECT, description="Project path; leave out for every active project"), "today": _TODAY},
           [], read_only=True, idempotent=True,
           output={"today": {"type": "string"}, "projects": {"type": "array", "items": {"type": "object"}}}),
     # -- actions: changes an agent makes after a review; each takes dry_run to show the change without making it --
@@ -1763,7 +1894,7 @@ MCP_EVENTS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project": {"type": "string", "description": "Only tasks of this project (top-level folder name)."},
+                "project": {"type": "string", "description": "Only tasks of this project (its path, as list_projects gives it)."},
                 "status": {"type": "string", "description": "Only tasks with this status."},
                 "priority": {"type": "string", "description": "Only tasks with this priority, one of the project's priorities."},
                 "tag": {"type": "string", "description": "Only tasks that have this tag."},
@@ -1813,7 +1944,8 @@ class EventSubscriptions:
 
 def event_matches(sub, payload):
     """Whether a subscription or stream (its `projects` and `filters`) wants this payload."""
-    if sub["projects"] is not None and payload.get("project") not in sub["projects"]:
+    project = payload.get("project") or ""
+    if sub["projects"] is not None and not any(project == p or project.startswith(p + "/") for p in sub["projects"]):
         return False  # the endpoint it subscribed through cannot see this project
     return all(payload.get(k) == v if k != "tag" else v in (payload.get("tags") or [])
                for k, v in sub["filters"].items())
@@ -1901,7 +2033,7 @@ def check_event_filters(workspace, filters):
                                             for k, v in filters.items()):
         raise McpError(-32602, "params must be an object of non-empty strings; allowed: %s" % ", ".join(schema))
     project = filters.get("project")
-    if project and workspace.projects is not None and project not in workspace.projects:
+    if project and not workspace.allows(project):
         raise McpError(-32602, "project not allowed: %s" % project)
     return filters
 
@@ -2172,6 +2304,7 @@ class McpServer:
             raise McpError(-32602, "unknown tool: %s" % name)
         if not isinstance(args, dict):
             raise McpError(-32602, "arguments must be an object")
+        self._found = None
         try:
             return self.text(tool(args))
         except ApiError as e:
@@ -2215,11 +2348,10 @@ class McpServer:
         With `inherit`, the model also lists the milestones and epics of its ancestor projects (README `parent`) that
         it does not declare itself, as `inherited_milestones` and `inherited_epics` (each with `from`, the declaring project).
         """
-        if not project or "/" in project or "\\" in project or project.startswith("."):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "project must be a top-level folder name, see list_projects")
-        names = [e["name"] for e in self.workspace.list("") if e["kind"] == "dir"]
-        if project not in names:
-            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s. Available: %s" % (project, ", ".join(names) or "none"))
+        found = self.found()
+        if project not in found:
+            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s. Use a project path from list_projects: %s"
+                           % (project, ", ".join(found) or "none"))
         try:
             data, _ = self.workspace.read(project + "/README.md")
             text = data.decode("utf-8")
@@ -2227,6 +2359,7 @@ class McpServer:
             text = ""
         fields, _ = frontmatter(text)
         model = project_model(fields)
+        model["parent"] = found[project]
         model["inherited_milestones"], model["inherited_epics"] = [], []
         if inherit:
             have = {"milestones": {m["name"] for m in model["milestones"]}, "epics": {e["name"] for e in model["epics"]}}
@@ -2244,6 +2377,17 @@ class McpServer:
                             model["inherited_" + kind].append(dict(item, **{"from": name}))
                 name = parent["parent"]
         return model, text
+
+    def found(self):
+        """{project path: parent} of every allowed project, read once per tool call."""
+        if getattr(self, "_found", None) is None:
+            self._found = self.workspace.project_parents()
+        return self._found
+
+    def task_project(self, rel):
+        """(project, rest) for a path in a project's tasks/ folder: the longest project path that matches."""
+        best = max((p for p in self.found() if rel.startswith(p + "/tasks/")), key=len, default=None)
+        return (best, rel[len(best) + len("/tasks/"):]) if best else (None, "")
 
     @staticmethod
     def owner_of(models, start, key, value):
@@ -2289,14 +2433,14 @@ class McpServer:
         return paths
 
     @staticmethod
-    def task_summary(path, text, rev, model):
+    def task_summary(path, text, rev, model, project):
         """The task as the tools report it. Keys starting with _ are internal (see public())."""
         fields, body = frontmatter(text)
         name = path.rsplit("/", 1)[-1]
         slug = path.rsplit("/", 2)[-2] if name.lower() == "readme.md" else name[:-3]
         status = fields.get("status") or model["initial"]  # like the app: a task without one is in the first status
         return {
-            "_project": path.split("/", 1)[0],
+            "_project": project,
             "_own": {kind: split_list(fields.get(key)) for kind, key in RELATIONS.items()},
             "path": path,
             "slug": slug,
@@ -2332,7 +2476,7 @@ class McpServer:
         for path in self.task_paths(project):
             try:
                 data, rev = self.workspace.read(path)
-                tasks.append(self.task_summary(path, data.decode("utf-8"), rev, model))
+                tasks.append(self.task_summary(path, data.decode("utf-8"), rev, model, project))
             except (FileNotFoundError, UnicodeDecodeError):
                 continue
         return tasks
@@ -2340,14 +2484,12 @@ class McpServer:
     def load_graph(self):
         """Every allowed project's tasks with their relations resolved: ({project: model}, {project: [task]})."""
         models, graph = {}, {}
-        for entry in self.workspace.list(""):
-            if entry["kind"] != "dir":
-                continue
+        for name in self.found():
             try:
-                models[entry["name"]], _ = self.load_project(entry["name"])
+                models[name], _ = self.load_project(name)
             except ApiError:
                 continue
-            graph[entry["name"]] = self.load_tasks(entry["name"], models[entry["name"]])
+            graph[name] = self.load_tasks(name, models[name])
         link_relations(graph)
         return models, graph
 
@@ -2474,15 +2616,9 @@ class McpServer:
     def tool_list_projects(self, args):
         ws = self.workspace
         projects = []
-        for entry in ws.list(""):
-            if entry["kind"] == "dir":
-                has_readme = os.path.isfile(os.path.join(ws.root, entry["name"], "README.md"))
-                try:
-                    parent = self.load_project(entry["name"])[0]["parent"] or None
-                except ApiError:
-                    parent = None
-                projects.append({"name": entry["name"], "readme": entry["name"] + "/README.md" if has_readme else None,
-                                 "parent": parent})
+        for name, parent in self.found().items():
+            has_readme = os.path.isfile(os.path.join(ws.root, *name.split("/"), "README.md"))
+            projects.append({"name": name, "readme": name + "/README.md" if has_readme else None, "parent": parent or None})
         return {"projects": projects}
 
     def tool_get_project(self, args):
@@ -2528,10 +2664,9 @@ class McpServer:
         epics = grouped("epic", model["epics"], model["inherited_epics"])
         sub_projects = []
         for name in sorted(graph):
-            sub_model = self.load_project(name)[0]
-            if sub_model["parent"] != project or name == project:
+            if models[name]["parent"] != project or name == project:
                 continue
-            sub_text = self.load_project(name)[1]
+            sub_text = self.load_project(name, inherit=False)[1]
             sub_fields, sub_body = frontmatter(sub_text)
             sub_tasks = graph[name]
             closed = sum(1 for t in sub_tasks if t["kind"] == "closed")
@@ -2662,7 +2797,8 @@ class McpServer:
             _, readme_rev = self.workspace.read(readme_path)
             self.workspace.write(readme_path, append_to_section(readme, "Tasks", link).encode("utf-8"), if_match=readme_rev)
         else:
-            fresh = "\n".join(["---", "type: project", "status: active", "---", "", "# %s" % project, "", "## Tasks", "", link, ""])
+            fresh = "\n".join(["---", "type: project", "status: active", "---", "", "# %s" % project.rsplit("/", 1)[-1], "",
+                               "## Tasks", "", link, ""])
             self.workspace.write(readme_path, fresh.encode("utf-8"), if_none_match="*")
         created = self.public(self.find_task(self.load_graph()[1], path))
         emit_mcp_event("task.created", dict(created, project=project))
@@ -2678,10 +2814,9 @@ class McpServer:
         if unknown:
             raise ApiError(HTTPStatus.BAD_REQUEST, "cannot set %s here; allowed: %s. Use write_file for other fields."
                            % (", ".join(unknown), ", ".join(allowed)))
-        parts = self.workspace.resolve(path)[1].split("/")
-        if len(parts) < 3 or parts[1] != "tasks" or not parts[-1].lower().endswith(".md"):
+        project, rest = self.task_project(self.workspace.resolve(path)[1])
+        if not project or not rest.lower().endswith(".md"):
             raise ApiError(HTTPStatus.BAD_REQUEST, "path must be a task file like <project>/tasks/<name>.md")
-        project = parts[0]
         model, _ = self.load_project(project)
         data, current = self.workspace.read(path)
         try:
@@ -2955,10 +3090,10 @@ class McpServer:
         steps = args.get("steps")
         if not isinstance(steps, list) or not 1 <= len(steps) <= 12 or not all(isinstance(s, str) and s.strip() and "\n" not in s for s in steps):
             raise ApiError(HTTPStatus.BAD_REQUEST, "steps must be a list of 1 to 12 one-line strings")
-        parts = self.workspace.resolve(path)[1].split("/")
-        if len(parts) < 3 or parts[1] != "tasks" or not parts[-1].lower().endswith(".md"):
+        project, rest = self.task_project(self.workspace.resolve(path)[1])
+        if not project or not rest.lower().endswith(".md"):
             raise ApiError(HTTPStatus.BAD_REQUEST, "path must be a task file like <project>/tasks/<name>.md")
-        self.load_project(parts[0])
+        self.load_project(project)
         data, current = self.workspace.read(path)
         wanted = self.arg(args, "revision", False)
         if wanted and wanted != current:
@@ -3037,15 +3172,16 @@ class McpServer:
         update_task do, with `changed` listing what differs from `before`. Never raises: a write has
         already happened and must not fail because of an event."""
         try:
-            parts = self.workspace.resolve(path)[1].split("/")
-            is_task = len(parts) >= 3 and parts[1] == "tasks" and parts[-1].lower().endswith(".md") \
-                and (len(parts) == 3 or (len(parts) == 4 and parts[-1].lower() == "readme.md"))
-            if not is_task:
+            self._found = None  # the write may have added or moved a project
+            project, rest = self.task_project(self.workspace.resolve(path)[1])
+            parts = rest.split("/")
+            is_task = parts[-1].lower().endswith(".md") and (len(parts) == 1 or (len(parts) == 2 and parts[-1].lower() == "readme.md"))
+            if not project or not is_task:
                 return
-            model, _ = self.load_project(parts[0])
+            model, _ = self.load_project(project)
             data, rev = self.workspace.read(path)
             text = data.decode("utf-8")
-            payload = dict(self.public(self.task_summary(path, text, rev, model)), project=parts[0], via=via)
+            payload = dict(self.public(self.task_summary(path, text, rev, model, project)), project=project, via=via)
             if created or before is None:
                 emit_mcp_event("task.created", payload)
                 return
@@ -3130,7 +3266,7 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--project", action="append", metavar="NAME",
-                        help="limit MCP and the web app to this top-level project folder (repeatable; default: all)")
+                        help="limit MCP and the web app to this project folder, a path such as workshop/cnc (repeatable; default: all)")
     parser.add_argument("--allow-host", action="append", metavar="HOST", default=[],
                         help="also accept this Host name on /mcp, e.g. a LAN IP or DNS name (repeatable)")
     parser.add_argument("--allow-private-webhooks", action="store_true",
@@ -3150,8 +3286,9 @@ def main(argv=None):
         layers = tool_layers(args.tools)
     except ValueError as e:
         sys.exit(str(e))
+    known = Workspace(root).project_parents() if args.project else {}
     for name in args.project or []:
-        if name.startswith(".") or "/" in name or not os.path.isdir(os.path.join(root, name)):
+        if name.replace("\\", "/").strip("/") not in known:
             sys.exit("Project folder not found in %s: %s" % (root, name))
 
     if args.mcp:

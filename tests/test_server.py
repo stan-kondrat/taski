@@ -835,6 +835,175 @@ class McpTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
 
 
+class SubProjectLinksTest(unittest.TestCase):
+    """Sub-projects listed in a project README (`## Sub-projects` or `## Projects`), in any folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = os.path.join(self.tmp, "ws")
+        files = {
+            "AGENTS.md": "rules",
+            "README.md": "# WS\n\n## Projects\n\n- [Workshop](./workshop/)\n",
+            "workshop/README.md": "---\ntype: project\nmilestones: v1\nepics: Build\n---\n# Workshop\n\n## Projects\n\n"
+                                  "Sub-projects, see [the old task](./tasks/bench.md):\n\n"
+                                  "- [RC airplane](./rc-airplane/README.md)\n- [Boat](../hobby/boat/)\n"
+                                  "- [Shop](https://example.com/shop/)\n\n## Tasks\n\n- [Bench](tasks/bench.md)\n",
+            "workshop/notes.md": "parent's notes",
+            "workshop/tasks/bench.md": "---\nstatus: todo\nmilestone: v1\n---\n# Bench\n",
+            "workshop/rc-airplane/README.md": "---\ntype: project\nmilestones: maiden\n---\n# RC airplane\n\n"
+                                              "## Sub-projects\n\n- [ESC](/workshop/rc-airplane/esc/)\n",
+            "workshop/rc-airplane/tasks/esc-setup.md": "---\nstatus: done\nmilestone: v1\nepic: Build\n---\n# ESC setup\n",
+            "workshop/rc-airplane/tasks/wing/README.md": "---\nstatus: todo\n---\n# Wing\n",
+            "workshop/rc-airplane/esc/README.md": "---\ntype: project\n---\n# ESC\n",
+            "workshop/rc-airplane/esc/tasks/solder.md": "---\nstatus: todo\nmilestone: maiden\n"
+                                                        "blocked-by: workshop/rc-airplane/esc-setup\n---\n# Solder\n",
+            "workshop/stray/README.md": "---\ntype: project\n---\n# Not listed anywhere\n",
+            "workshop/stray/tasks/x.md": "# X\n",
+            "hobby/boat/README.md": "---\ntype: project\n---\n# Boat\n",
+            "hobby/boat/tasks/hull.md": "---\nstatus: todo\nmilestone: v1\nrelated: bench\n---\n# Hull\n",
+            "other/README.md": "---\ntype: project\n---\n# Other\n",
+            "other/tasks/o.md": "# O\n",
+        }
+        for rel, text in files.items():
+            full = os.path.join(self.root, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(text)
+        self.next_id = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def call(self, mcp, tool, **args):
+        self.next_id += 1
+        reply = mcp.handle({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        text = reply["result"]["content"][0]["text"]
+        return reply["result"]["isError"], (text if reply["result"]["isError"] else json.loads(text))
+
+    def slurp(self, rel):
+        with open(os.path.join(self.root, *rel.split("/"))) as f:
+            return f.read()
+
+    def test_list_and_get(self):
+        mcp = server.McpServer(server.Workspace(self.root))
+        err, listed = self.call(mcp, "list_projects")
+        self.assertFalse(err, listed)
+        # listed sub-projects wherever they are (relative, `../`, root-absolute); a folder that is only nested is not one
+        self.assertEqual({p["name"]: p["parent"] for p in listed["projects"]}, {
+            "hobby": None, "hobby/boat": "workshop", "other": None, "workshop": None,
+            "workshop/rc-airplane": "workshop", "workshop/rc-airplane/esc": "workshop/rc-airplane"})
+        err, project = self.call(mcp, "get_project", project="workshop")
+        self.assertFalse(err, project)
+        self.assertEqual([(s["name"], s["total"], s["done"]) for s in project["sub_projects"]],
+                         [("hobby/boat", 1, 0), ("workshop/rc-airplane", 2, 1)])
+        self.assertEqual(project["task_count"], 1)  # its own tasks/ only, never a nested sub-project's
+        v1 = {m["name"]: m for m in project["milestones"]}["v1"]
+        self.assertEqual((v1["total"], v1["done"], v1["from_sub_projects"]), (3, 1, 2))
+        err, esc = self.call(mcp, "get_project", project="workshop/rc-airplane/esc")
+        self.assertEqual(esc["parent"], "workshop/rc-airplane")
+        self.assertEqual(sorted((m["name"], m.get("inherited_from")) for m in esc["milestones"]),
+                         [("maiden", "workshop/rc-airplane"), ("v1", "workshop")])
+        self.assertTrue(self.call(mcp, "get_project", project="workshop/stray")[0])
+
+    def test_parent_field_wins_and_cycles_are_ignored(self):
+        with open(os.path.join(self.root, "hobby", "boat", "README.md"), "w") as f:
+            f.write("---\ntype: project\nparent: other\n---\n# Boat\n")
+        with open(os.path.join(self.root, "workshop", "rc-airplane", "esc", "README.md"), "w") as f:
+            f.write("---\ntype: project\n---\n# ESC\n\n## Sub-projects\n\n- [Up](../)\n")
+        parents = server.Workspace(self.root).project_parents()
+        self.assertEqual(parents["hobby/boat"], "other")
+        self.assertEqual((parents["workshop/rc-airplane"], parents["workshop/rc-airplane/esc"]), ("workshop", "workshop/rc-airplane"))
+
+    def test_tasks(self):
+        mcp = server.McpServer(server.Workspace(self.root))
+        err, own = self.call(mcp, "list_tasks", project="workshop")
+        self.assertEqual([t["title"] for t in own["tasks"]], ["Bench"])
+        err, every = self.call(mcp, "list_tasks", project="workshop", include_sub_projects=True)
+        self.assertEqual(sorted(t["title"] for t in every["tasks"]), ["Bench", "ESC setup", "Hull", "Solder", "Wing"])
+        err, rc = self.call(mcp, "list_tasks", project="workshop/rc-airplane")
+        self.assertEqual(sorted(t["title"] for t in rc["tasks"]), ["ESC setup", "Wing"])
+        # relations across nested projects resolve on both sides
+        err, esc = self.call(mcp, "list_tasks", project="workshop/rc-airplane/esc")
+        solder = esc["tasks"][0]
+        self.assertEqual((solder["blocked"], [r["path"] for r in solder["blocked_by"]]),
+                         (False, ["workshop/rc-airplane/tasks/esc-setup.md"]))
+        self.assertEqual(solder["missing_relations"], [])
+        err, boat = self.call(mcp, "list_tasks", project="hobby/boat")
+        self.assertEqual(boat["tasks"][0]["missing_relations"], ["bench"])  # a bare name is this project's own
+        # create and update in a nested project; a relation is written as project-path/slug
+        err, made = self.call(mcp, "create_task", project="workshop/rc-airplane", title="Prop", milestone="v1",
+                              blocked_by=["wing", "workshop/rc-airplane/esc/solder"])
+        self.assertFalse(err, made)
+        self.assertEqual(made["path"], "workshop/rc-airplane/tasks/prop.md")
+        self.assertIn("blocked-by: wing, workshop/rc-airplane/esc/solder\n", self.slurp(made["path"]))
+        self.assertIn("- [Prop](tasks/prop.md)", self.slurp("workshop/rc-airplane/README.md"))
+        err, task = self.call(mcp, "update_task", path="workshop/rc-airplane/esc/tasks/solder.md",
+                              fields={"status": "done", "related": ["hobby/boat/hull"]})
+        self.assertFalse(err, task)
+        self.assertEqual(task["related"][0]["project"], "hobby/boat")
+        err, message = self.call(mcp, "update_task", path="workshop/rc-airplane/tasks/wing/README.md",
+                                 fields={"blocked_by": ["prop"]})
+        self.assertTrue(err)  # prop is already blocked by wing
+        err, split = self.call(mcp, "split_task", path="workshop/rc-airplane/tasks/wing/README.md", steps=["Cut ribs"])
+        self.assertFalse(err, split)
+        self.assertTrue(self.call(mcp, "update_task", path="workshop/stray/tasks/x.md", fields={"status": "todo"})[0])
+
+    def test_engine_tools(self):
+        mcp = server.McpServer(server.Workspace(self.root))
+        err, review = self.call(mcp, "review_project", project="workshop/rc-airplane", today="2026-12-13")
+        self.assertFalse(err, review)
+        self.assertEqual(review["project"], "workshop/rc-airplane")
+        err, nxt = self.call(mcp, "whats_next", today="2026-12-13")
+        self.assertFalse(err, nxt)
+        self.assertIn("workshop/rc-airplane/esc", [p["project"] for p in nxt["projects"]])
+        err, goal = self.call(mcp, "set_goal", project="workshop/rc-airplane", value=4, dry_run=True)
+        self.assertFalse(err, goal)
+        err, plan = self.call(mcp, "plan_milestone", project="workshop/rc-airplane", milestone="maiden", due="2027-01-10", dry_run=True)
+        self.assertFalse(err, plan)
+
+    def test_scope(self):
+        ws = server.Workspace(self.root)
+        self.assertEqual(ws.narrowed("workshop").projects,
+                         ("workshop", "hobby/boat", "workshop/rc-airplane", "workshop/rc-airplane/esc"))
+        sub = ws.narrowed("workshop/rc-airplane")
+        self.assertEqual(sub.projects, ("workshop/rc-airplane", "workshop/rc-airplane/esc"))
+        with self.assertRaises(server.ApiError):
+            ws.narrowed("workshop/stray")
+        with self.assertRaises(server.ApiError):
+            sub.narrowed("workshop")  # not allowed: a narrowed sub-project cannot widen to its parent
+        mcp = server.McpServer(sub)
+        err, listed = self.call(mcp, "list_projects")
+        self.assertEqual([p["name"] for p in listed["projects"]], ["workshop/rc-airplane", "workshop/rc-airplane/esc"])
+        # the way to the sub-project is listed, but not the parent's other files
+        err, root = self.call(mcp, "list_files")
+        self.assertEqual([e["name"] for e in root["entries"]], ["AGENTS.md", "README.md", "workshop"])
+        err, folder = self.call(mcp, "list_files", path="workshop")
+        self.assertEqual([e["name"] for e in folder["entries"]], ["rc-airplane"])
+        for path in ("workshop/notes.md", "workshop/README.md", "workshop/tasks/bench.md", "hobby/boat/README.md"):
+            self.assertTrue(self.call(mcp, "read_file", path=path)[0], path)
+        self.assertFalse(self.call(mcp, "read_file", path="workshop/rc-airplane/README.md")[0])
+        self.assertTrue(self.call(mcp, "write_file", path="workshop/new.md", content="x")[0])
+        self.assertTrue(self.call(mcp, "make_folder", path="workshop/rc-airplane/esc")[0])  # a project folder itself
+        self.assertTrue(self.call(mcp, "move_file", path="workshop/rc-airplane/esc", to="workshop/rc-airplane/x")[0])
+        self.assertFalse(self.call(mcp, "write_file", path="workshop/rc-airplane/esc/notes.md", content="x")[0])
+        self.assertTrue(self.call(mcp, "get_project", project="workshop")[0])
+        err, tasks = self.call(mcp, "list_tasks", project="workshop/rc-airplane/esc")
+        self.assertEqual(tasks["tasks"][0]["blocked_by"][0]["path"], "workshop/rc-airplane/tasks/esc-setup.md")
+        # a symlink inside the sub-project that points at the parent's files stays out
+        os.symlink(os.path.join(self.root, "workshop", "tasks"), os.path.join(self.root, "workshop", "rc-airplane", "up"))
+        self.assertTrue(self.call(mcp, "read_file", path="workshop/rc-airplane/up/bench.md")[0])
+        # a parent narrowed through the endpoint reaches a listed sub-project in another folder
+        err, boat = self.call(server.McpServer(ws.narrowed("workshop")), "list_tasks", project="hobby/boat")
+        self.assertFalse(err, boat)
+        # events of nested projects reach a subscription limited to the parent
+        self.assertTrue(server.event_matches({"projects": ("workshop",), "filters": {}}, {"project": "workshop/rc-airplane"}))
+        self.assertFalse(server.event_matches({"projects": ("workshop/rc-airplane",), "filters": {}}, {"project": "workshop"}))
+
+    def test_cli_project_paths(self):
+        with self.assertRaises(SystemExit):
+            server.main(["--root", self.root, "--project", "workshop/stray", "--mcp"])
+
+
 class ListFilesTest(unittest.TestCase):
     """list_files with times and hashes: what a client needs to catch up after it was away."""
 

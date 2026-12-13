@@ -488,17 +488,19 @@ let allProjects = [];
 
 /**
  * Addresses name a sub-project with its parents (`getpropertydone/product`) in the route and in
- * `project=`; the folders stay flat. Tell the views which folder has which parents, read a
+ * `project=`, wherever its folder is. A folder inside its parent's adds only the rest of its path
+ * (`workshop/cnc`, not `workshop/workshop/cnc`). Tell the views which folder has which parents, read a
  * `project=` given that way, and write it in that form.
  */
 function syncUrlProjects() {
   const tree = Taski.projects.projectTree(allProjects);
-  setUrlProjects(allProjects.map((p) => {
-    /** @type {string[]} */
-    const chain = [];
-    for (let q = /** @type {import('./projects.js').Project | null} */ (p); q; q = tree.parentOf(q)) chain.unshift(q.path);
-    return { path: p.path, prefix: chain.join('/') };
-  }));
+  /** @type {(p: import('./projects.js').Project) => string} */
+  const prefixOf = (p) => {
+    const up = tree.parentOf(p);
+    if (!up) return p.path;
+    return `${prefixOf(up)}/${p.path.startsWith(`${up.path}/`) ? p.path.slice(up.path.length + 1) : p.path}`;
+  };
+  setUrlProjects(allProjects.map((p) => ({ path: p.path, prefix: prefixOf(p) })));
   if (focusProject) {
     const hit = projectFromUrl(focusProject);
     if (hit && !hit.rest) focusProject = hit.path;
@@ -762,7 +764,7 @@ function ctx() {
     },
     setProjectFields: async (project, fields, opts) => {
       try {
-        await setProjectFields(/** @type {any} */ (storage), project, fields, opts);
+        await setProjectFields(/** @type {any} */ (storage), project, fields, { ...opts, workspace: /** @type {any} */ ({ ...workspace, projects: allProjects }) });
         notify('Saved');
         await refresh();
       } catch (e) {

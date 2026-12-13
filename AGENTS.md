@@ -26,6 +26,9 @@
   twin in `server.py` for the MCP tools `whats_next`, `review_project` and `goal_review`. Change
   both together (rules, weights, wording), so agents and the app always agree. Goal log lines are
   written by `setProjectFields` (projects.js) and `set_goal`/`plan_milestone` (server.py) in the same format.
+- Projects are found the same way in both: `loadWorkspace` (projects.js) and `Workspace.project_parents`
+  (server.py). A project is named by its folder path; sub-projects are the folders a project README lists
+  under `## Sub-projects` (or `## Projects`), wherever they are, and `parent:` wins over those lists.
 - Storage adapters (`taski_src/storage/`) move raw text only. Task and project meaning
   lives in `markdown.js`, `tasks.js`, `projects.js` and `files.js`.
 - Edits to Markdown files must change only the lines they need. Never rewrite a whole
