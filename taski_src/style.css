@@ -223,6 +223,9 @@ dl.extra dd { margin: 0; }
 .md li.check label { display: inline-flex; gap: 6px; align-items: baseline; cursor: pointer; }
 .md li.check input { margin: 0; padding: 0; }
 .md li.check input:checked + span { color: var(--muted); text-decoration: line-through; }
+.md li.check.cancelled input + span { color: var(--muted); text-decoration: line-through; opacity: .75; }
+.md li.check .check-state { font-size: 11px; line-height: 1.6; padding: 0 6px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); }
+.md li.check.question .check-state { background: color-mix(in srgb, #c7891f 18%, transparent); color: #9a6410; }
 pre.raw { white-space: pre-wrap; }
 
 .actions { display: flex; gap: 10px; align-items: center; margin-top: 20px; flex-wrap: wrap; }
@@ -744,7 +747,7 @@ figure.burnup figcaption p { margin: 4px 0 0; }
 .legend .key.target::before { border-top: 1.5px dashed var(--muted); }
 .legend .key.pace::before { border-top: 2px dotted var(--warn); }
 
-/* ---- goal panel: motivation factors, lever, check-in, goal log ---- */
+/* ---- motivation panel: factors, lever ---- */
 .goal-panel { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 12px 0; display: grid; gap: 10px; }
 .goal-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
 .goal-panel-head h3 { margin: 0; font-size: 15px; }
@@ -761,10 +764,5 @@ figure.burnup figcaption p { margin: 4px 0 0; }
 .factor.lever .label { color: var(--accent); font-weight: 600; }
 .factor.lever .meter .fill { background: #c7891f; }
 .lever-hint { margin: 0; font-size: 13px; }
-.lever-hint .label, .check-in strong { font-weight: 600; }
-.check-in p { margin: 0 0 6px; }
-.check-in-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.check-in-form input { flex: 1 1 200px; min-width: 0; }
-.check-in-form.busy { opacity: .6; pointer-events: none; }
-.goal-log ul { margin: 6px 0 0; padding-left: 18px; }
+.lever-hint .label { font-weight: 600; }
 @media (max-width: 640px) { .factor { grid-template-columns: 76px 1fr 48px; } .factor > .muted { grid-column: 1 / -1; } }

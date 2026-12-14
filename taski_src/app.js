@@ -497,7 +497,7 @@ function syncUrlProjects() {
   /** @type {(p: import('./projects.js').Project) => string} */
   const prefixOf = (p) => {
     const up = tree.parentOf(p);
-    if (!up) return p.path;
+    if (!up || !up.path) return p.path; // the root project's own path is '', so its children keep theirs
     return `${prefixOf(up)}/${p.path.startsWith(`${up.path}/`) ? p.path.slice(up.path.length + 1) : p.path}`;
   };
   setUrlProjects(allProjects.map((p) => ({ path: p.path, prefix: prefixOf(p) })));

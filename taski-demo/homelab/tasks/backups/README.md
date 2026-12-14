@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: high
 created: 2026-10-22
-tags: backups, restic
+labels: backups, restic
 ---
 
 # Set up 3-2-1 backups

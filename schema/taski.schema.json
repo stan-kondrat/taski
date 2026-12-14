@@ -1,0 +1,455 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stan-kondrat.github.io/taski/specs/taski.schema.json",
+  "title": "Taski Markdown files",
+  "description": "What a Taski Markdown file can contain, as JSON: one object per file. A workspace is a folder of these files: a `README.md` at the root (the workspace) and one in every project folder, tasks in each project's `tasks/` folder, and `AGENTS.md` at the root with the format rules AI agents read before they change any file. A project's settings for its tasks (`task-` keys: statuses, priorities, efforts, labels) and its `status` and `created` live in the frontmatter at the top. So do a task's status, priority, effort, labels, milestone, epic and dates. A task's relations and files, and a project's milestones, epics, motivation and lists of sub-projects, tasks and files, can be written in either of two places: in the frontmatter, or as a `## Section` in the text. When a file has both, the frontmatter wins. In the frontmatter a field is one `key: value` line between `---` lines, with lists comma-separated: a strict subset of YAML, no nesting and no multi-line values. As a section, it is a `## Heading` followed by the value: one line for a single value, one list item `- ` per entry for a list. A section runs until the next heading, so write other text before it or under a heading of its own. The motivation fields share one section: `### Importance`, `### Confidence` and `### Reward` under `## Motivation`, each followed by its value; in the frontmatter they are `motivation-importance`, `motivation-confidence` and `motivation-reward`. Two fields fit only in the text: `notes` and `checklist`. Frontmatter keys Taski does not know are allowed and stay in the file, but they are not part of this JSON. Every field is optional: a file sets what it needs, and `default` shows the value Taski uses for what it leaves out. Where a file sits, its path and anything Taski works out across files (the tree of projects, files found in folders, progress) are not part of a file and not described here.",
+  "anyOf": [{ "$ref": "#/$defs/project" }, { "$ref": "#/$defs/task" }],
+  "$defs": {
+    "project": {
+      "title": "Project README",
+      "description": "The `README.md` of a project folder, or of the workspace root, which is a project too. A folder is a project when the project above it lists it in `projects`; the root lists the top-level ones. Its frontmatter sets the project's task setup (statuses, priorities, effort sizes, labels); its frontmatter or sections hold its milestones, epics and motivation, and list its tasks, sub-projects and attached files. Projects form a tree: a project can list many sub-projects, and each project should be listed by one project only. If two list the same one, it goes under the first of them, by folder. A project may add its own `AGENTS.md` with instructions for agents.",
+      "x-taski-source": "README.md",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "description": "The project's name. As a section it is the first `# Heading`, not a `## Section`. Without one, Taski shows the folder name, or `Taski` for the root.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "title",
+          "x-taski-section": "first `# Heading`",
+          "$ref": "#/$defs/line",
+          "examples": ["Side business: Invoicely"]
+        },
+        "status": {
+          "description": "Whether the project is being worked on.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "status",
+          "enum": ["active", "paused", "archived"],
+          "default": "active"
+        },
+        "created": {
+          "description": "Day the project was created.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "created",
+          "$ref": "#/$defs/date"
+        },
+        "task_statuses_open": {
+          "description": "Statuses of tasks that are not finished, in board order. A new task starts in the first one. A task's `status` is one of these or of `task_statuses_closed`.",
+          "x-taski-group": "Task setup",
+          "x-taski-frontmatter": "task-statuses-open",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/list_item" },
+          "default": ["todo", "doing", "blocked"],
+          "examples": [["todo", "doing", "review"]]
+        },
+        "task_statuses_closed": {
+          "description": "Statuses that mean finished, in board order after the open ones. Must not repeat an open status.",
+          "x-taski-group": "Task setup",
+          "x-taski-frontmatter": "task-statuses-closed",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/list_item" },
+          "default": ["done", "cancelled"],
+          "examples": [["done", "cancelled"]]
+        },
+        "task_priorities": {
+          "description": "The project's task priorities, highest first. A task may also have none, which ranks after all of them.",
+          "x-taski-group": "Task setup",
+          "x-taski-frontmatter": "task-priorities",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/list_item" },
+          "default": ["high", "normal", "low"],
+          "examples": [["urgent", "high", "medium", "low"]]
+        },
+        "task_efforts": {
+          "description": "The project's effort sizes, smallest first, like story points. Written `S=1, M=3, L=5`, or as plain numbers `1, 2, 3, 5, 8` that are their own points.",
+          "x-taski-group": "Task setup",
+          "x-taski-frontmatter": "task-efforts",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/effort" },
+          "default": [{ "name": "S", "points": 1 }, { "name": "M", "points": 3 }, { "name": "L", "points": 5 }]
+        },
+        "task_labels": {
+          "description": "Suggested labels for the project's tasks. Tasks may use others too.",
+          "x-taski-group": "Task setup",
+          "x-taski-frontmatter": "task-labels",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/list_item" },
+          "examples": [["bug", "idea", "research"]]
+        },
+        "milestones": {
+          "description": "The project's milestones (when), in order, each with an optional date. In the frontmatter: `milestones: MVP (2026-12-01), Beta, 1.0`. As a `## Milestones` section, one list item each, with optional notes after a colon: `- MVP (2026-12-01): waitlist open`. When the frontmatter lists the milestones, the section's notes still count.",
+          "x-taski-group": "Plan",
+          "x-taski-frontmatter": "milestones",
+          "x-taski-section": "Milestones",
+          "type": "array",
+          "items": { "$ref": "#/$defs/milestone" }
+        },
+        "epics": {
+          "description": "The project's epics (what): themes or features, without dates. In the frontmatter: `epics: Auth, Billing`. As a `## Epics` section, one list item each, with optional notes after a colon: `- Billing: checkout, invoices and refunds`. When the frontmatter lists the epics, the section's notes still count.",
+          "x-taski-group": "Plan",
+          "x-taski-frontmatter": "epics",
+          "x-taski-section": "Epics",
+          "type": "array",
+          "items": { "$ref": "#/$defs/epic" }
+        },
+        "motivation_importance": {
+          "description": "How much the result matters to you, 1 (little) to 5 (a lot). Part of the project's motivation, which Taski's motivation engine uses.",
+          "x-taski-group": "Motivation",
+          "x-taski-frontmatter": "motivation-importance",
+          "x-taski-section": "`## Motivation` › `### Importance`",
+          "$ref": "#/$defs/scale",
+          "maximum": 5
+        },
+        "motivation_confidence": {
+          "description": "How sure you are to reach it, 1 (unlikely) to 5 (certain). Part of the project's motivation, which Taski's motivation engine uses.",
+          "x-taski-group": "Motivation",
+          "x-taski-frontmatter": "motivation-confidence",
+          "x-taski-section": "`## Motivation` › `### Confidence`",
+          "$ref": "#/$defs/scale",
+          "maximum": 5
+        },
+        "motivation_reward": {
+          "description": "What finishing the project gives you, in one line. Part of the project's motivation, which Taski's motivation engine uses.",
+          "x-taski-group": "Motivation",
+          "x-taski-frontmatter": "motivation-reward",
+          "x-taski-section": "`## Motivation` › `### Reward`",
+          "$ref": "#/$defs/line",
+          "examples": ["20 paying users, about $180 a month"]
+        },
+        "projects": {
+          "description": "The projects one level down, inside this one; at the root, the top-level projects. Each of them can list its own, as deep as you need. In the frontmatter, folder paths relative to the README: `projects: homelab, side-business`. As a section, links to their folders: `- [Homelab](./homelab/)`. Plain web hosting finds projects only through these lists.",
+          "x-taski-group": "Contents",
+          "x-taski-frontmatter": "projects",
+          "x-taski-section": "Projects",
+          "type": "array",
+          "items": { "$ref": "#/$defs/link" },
+          "x-taski-relation": "one to many"
+        },
+        "tasks": {
+          "description": "The project's tasks. In the frontmatter, paths relative to the README: `tasks: tasks/fix-login.md`. As a section, links: `- [Fix login](./tasks/fix-login.md)`. Every task in `tasks/` should be listed: plain web hosting finds tasks only through this list.",
+          "x-taski-group": "Contents",
+          "x-taski-frontmatter": "tasks",
+          "x-taski-section": "Tasks",
+          "type": "array",
+          "items": { "$ref": "#/$defs/link" }
+        },
+        "files": {
+          "description": "Attached documents: files in the project folder (outside `tasks/`), or full URLs of outside documents. In the frontmatter, their paths or URLs; as a section, links. Add an entry for every file you add.",
+          "x-taski-group": "Contents",
+          "x-taski-frontmatter": "files",
+          "x-taski-section": "Files",
+          "type": "array",
+          "items": { "$ref": "#/$defs/link" }
+        },
+        "notes": {
+          "description": "The rest of the text: everything after the title that is not `## Projects`, `## Tasks`, `## Files`, `## Milestones`, `## Epics` or `## Motivation`. Free Markdown.",
+          "x-taski-group": "Contents",
+          "x-taski-section": "the rest of the text",
+          "type": "string"
+        }
+      }
+    },
+
+    "task": {
+      "title": "Task",
+      "description": "A task: a single file `tasks/<name>.md`, or a folder `tasks/<name>/README.md` with its related files next to it, in a project folder. Its name is the file or folder name; relations to other tasks use it. Tasks relate many-to-many, in the same project or across projects. Each relation has a type: `blocked_by`, `blocks`, or `related` (no blocking). It is written on one of the two tasks only, and Taski shows it on both.",
+      "x-taski-source": "tasks/<name>.md",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {
+          "description": "The task's name. As a section it is the first `# Heading`, not a `## Section`. Without one, Taski shows the file or folder name.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "title",
+          "x-taski-section": "first `# Heading`",
+          "$ref": "#/$defs/line",
+          "examples": ["Stripe checkout"]
+        },
+        "status": {
+          "description": "One of the project's `task_statuses_open` or `task_statuses_closed`. Without it the task is in the first open status.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "status",
+          "$ref": "#/$defs/list_item",
+          "examples": ["doing"]
+        },
+        "priority": {
+          "description": "One of the project's `task_priorities`. Left out: no priority.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "priority",
+          "$ref": "#/$defs/list_item",
+          "examples": ["high"]
+        },
+        "effort": {
+          "description": "One of the project's `task_efforts` by name, like `M` or `3`. Left out: not sized.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "effort",
+          "$ref": "#/$defs/list_item",
+          "examples": ["M"]
+        },
+        "labels": {
+          "description": "Task labels, any text; the project's `task_labels` are suggestions.",
+          "x-taski-group": "Basics",
+          "x-taski-frontmatter": "labels",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/list_item" },
+          "examples": [["ui", "bug"]]
+        },
+        "milestone": {
+          "description": "One of the project's `milestones`, or of its parent projects'. A task has at most one.",
+          "x-taski-group": "Plan",
+          "x-taski-frontmatter": "milestone",
+          "$ref": "#/$defs/list_item",
+          "examples": ["MVP"]
+        },
+        "epic": {
+          "description": "One of the project's `epics`, or of its parent projects'. A task has at most one.",
+          "x-taski-group": "Plan",
+          "x-taski-frontmatter": "epic",
+          "$ref": "#/$defs/list_item",
+          "examples": ["Billing"]
+        },
+        "due": {
+          "description": "Day the task should be done.",
+          "x-taski-group": "Dates",
+          "x-taski-frontmatter": "due",
+          "$ref": "#/$defs/date"
+        },
+        "created": {
+          "description": "Day the task was made.",
+          "x-taski-group": "Dates",
+          "x-taski-frontmatter": "created",
+          "$ref": "#/$defs/date"
+        },
+        "started": {
+          "description": "Day work on the task started: Taski sets it the first time the task moves from the first open status to another open one. Kept after that.",
+          "x-taski-group": "Dates",
+          "x-taski-frontmatter": "started",
+          "$ref": "#/$defs/date"
+        },
+        "finished": {
+          "description": "Day the task moved to a closed status. Removed when it is reopened; kept when it moves between closed statuses. Taski sets `created`, `started` and `finished` itself as the task moves; write them by hand only to correct them.",
+          "x-taski-group": "Dates",
+          "x-taski-frontmatter": "finished",
+          "$ref": "#/$defs/date"
+        },
+        "blocked_by": {
+          "description": "Tasks that must finish first. The task is blocked while any of them is not in a closed status. No cycles: a task must not end up waiting for itself.",
+          "x-taski-group": "Relations",
+          "x-taski-frontmatter": "blocked-by",
+          "x-taski-section": "Blocked by",
+          "x-taski-relation": "many to many",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/task_ref" }
+        },
+        "blocks": {
+          "description": "Tasks that wait for this one. `A blocks B` and `B blocked-by A` mean the same; write it on one task only.",
+          "x-taski-group": "Relations",
+          "x-taski-frontmatter": "blocks",
+          "x-taski-section": "Blocks",
+          "x-taski-relation": "many to many",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/task_ref" }
+        },
+        "related": {
+          "description": "Tasks that are related, without blocking either way.",
+          "x-taski-group": "Relations",
+          "x-taski-frontmatter": "related",
+          "x-taski-section": "Related",
+          "x-taski-relation": "many to many",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/task_ref" }
+        },
+        "files": {
+          "description": "Attached documents: files (a folder task keeps them in its folder, a single-file task in `<project>/files/<name>/`), or full URLs of outside documents. In the frontmatter, their paths or URLs; as a section, links.",
+          "x-taski-group": "Contents",
+          "x-taski-frontmatter": "files",
+          "x-taski-section": "Files",
+          "type": "array",
+          "items": { "$ref": "#/$defs/link" }
+        },
+        "checklist": {
+          "description": "The task's checklist: lines marked `- [ ]`, `- [/]`, `- [x]`, `- [-]` or `- [?]` anywhere in the text, in order.",
+          "x-taski-group": "Contents",
+          "x-taski-section": "`- [ ]`, `- [/]`, `- [x]`, `- [-]`, `- [?]` lines",
+          "type": "array",
+          "items": { "$ref": "#/$defs/checklist_item" }
+        },
+        "notes": {
+          "description": "The rest of the text: everything after the title that is not one of the sections above, like the task's description. Checklist lines stay in it too.",
+          "x-taski-group": "Contents",
+          "x-taski-section": "the rest of the text",
+          "type": "string"
+        }
+      }
+    },
+
+    "milestone": {
+      "title": "Milestone",
+      "description": "A delivery checkpoint (when), with an optional date: `MVP (2026-12-01)` in the frontmatter list, or `- MVP (2026-12-01): notes` under `## Milestones`.",
+      "x-taski-source": "frontmatter `milestones`",
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "What tasks write in their `milestone` field.",
+          "$ref": "#/$defs/list_item",
+          "examples": ["MVP"]
+        },
+        "due": {
+          "description": "The date in brackets after the name.",
+          "$ref": "#/$defs/date"
+        },
+        "notes": {
+          "description": "What the milestone is about or what reaching it gives: the text after the colon in its `## Milestones` item. One line.",
+          "x-taski-source": "section `## Milestones`",
+          "$ref": "#/$defs/line",
+          "examples": ["waitlist open, first signups"]
+        }
+      },
+      "examples": [{ "name": "MVP", "due": "2026-12-01", "notes": "waitlist open, first signups" }]
+    },
+
+    "epic": {
+      "title": "Epic",
+      "description": "A theme or feature (what). It has no date: it is done when all of its tasks are. Written `Billing` in the frontmatter list, or `- Billing: notes` under `## Epics`.",
+      "x-taski-source": "frontmatter `epics`",
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "What tasks write in their `epic` field.",
+          "$ref": "#/$defs/list_item",
+          "examples": ["Billing"]
+        },
+        "notes": {
+          "description": "What the epic covers: the text after the colon in its `## Epics` item. One line.",
+          "x-taski-source": "section `## Epics`",
+          "$ref": "#/$defs/line",
+          "examples": ["checkout, invoices and refunds"]
+        }
+      },
+      "examples": [{ "name": "Billing", "notes": "checkout, invoices and refunds" }]
+    },
+
+    "effort": {
+      "title": "Effort size",
+      "description": "One effort size and its points. Written `M=3`, or a plain number `3` that is its own points. A name without points counts as its position (1, 2, 3...). Points are a Scale, from 1 to 10.",
+      "x-taski-source": "frontmatter `task-efforts`",
+      "type": "object",
+      "required": ["name", "points"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "What tasks write in their `effort` field.",
+          "$ref": "#/$defs/list_item",
+          "examples": ["M", "3"]
+        },
+        "points": {
+          "description": "How much work it is, relative to the other sizes. That covers T-shirt sizes (`S=1, M=3, L=5, XL=8`) and short point scales (`1, 2, 3, 5, 8`).",
+          "$ref": "#/$defs/scale",
+          "examples": [3]
+        }
+      },
+      "examples": [{ "name": "M", "points": 3 }]
+    },
+
+    "checklist_item": {
+      "title": "Checklist item",
+      "description": "One checklist line: a list item that starts with a mark in brackets. `- [ ]` open, `- [/]` doing, `- [x]` done, `- [-]` cancelled, `- [?]` question. Progress counts the items that are not cancelled, and the done ones among them. Viewers that know only `[ ]` and `[x]` show the others as plain text.",
+      "x-taski-source": "`- [ ]`, `- [/]`, `- [x]`, `- [-]`, `- [?]` lines",
+      "type": "object",
+      "required": ["text", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "description": "The item's text, as Markdown.",
+          "$ref": "#/$defs/line"
+        },
+        "state": {
+          "description": "The mark in brackets: ` ` open, `/` doing, `x` (or `X`) done, `-` cancelled, `?` question (needs an answer before it can go on).",
+          "enum": ["open", "doing", "done", "cancelled", "question"]
+        }
+      },
+      "examples": [
+        { "text": "Sub-project cards on the parent project page", "state": "done" },
+        { "text": "Group the board by epic", "state": "doing" }
+      ]
+    },
+
+    "link": {
+      "title": "Link",
+      "description": "A link to a file or folder. As a section list item `- [text](href)`; in a frontmatter list, just the target.",
+      "x-taski-source": "`- [text](href)`",
+      "type": "object",
+      "required": ["href"],
+      "additionalProperties": false,
+      "properties": {
+        "href": {
+          "description": "The target as written: a path relative to the file, or a full URL for an outside document.",
+          "type": "string",
+          "examples": ["./tasks/conflict-ui.md", "https://github.com/stan-kondrat/taski"]
+        },
+        "text": {
+          "description": "The link text.",
+          "$ref": "#/$defs/line"
+        }
+      },
+      "examples": [{ "href": "./tasks/conflict-ui.md", "text": "Show a warning when a file changed on disk" }]
+    },
+
+    "task_ref": {
+      "title": "Task reference",
+      "description": "Names a task in a relation: its slug (`fix-login` for `tasks/fix-login.md` or `tasks/fix-login/README.md`), or `<project>/<slug>` for a task in another project. Must not name the task itself.",
+      "type": "string",
+      "pattern": "^[^,\\s/](?:[^,\\r\\n]*[^,\\s/])?$",
+      "examples": ["fix-login", "homelab/backup-nas"]
+    },
+
+    "date": {
+      "title": "Date",
+      "description": "A day, written `YYYY-MM-DD`.",
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "examples": ["2026-12-01"]
+    },
+
+    "scale": {
+      "title": "Scale",
+      "description": "A whole number from 1 (low) to 10 (high). A field may allow less of the range, like 1 to 5.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "examples": [3, 8]
+    },
+
+    "list_item": {
+      "title": "Name",
+      "description": "One name from a comma-separated frontmatter list, like a status, priority or tag: one line, no commas, no spaces at either end.",
+      "type": "string",
+      "pattern": "^[^,\\s](?:[^,\\r\\n]*[^,\\s])?$",
+      "examples": ["doing", "MVP", "1.0"]
+    },
+
+    "line": {
+      "title": "Line",
+      "description": "Text on one line. Frontmatter values cannot span lines.",
+      "type": "string",
+      "pattern": "^[^\\r\\n]*$"
+    }
+  }
+}

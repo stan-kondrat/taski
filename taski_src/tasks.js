@@ -3,11 +3,19 @@
 (function (Taski) {
 'use strict';
 
-const { checklist, getTitle, parseFrontmatter, setCheckbox, setField, sectionItems, sectionLinks, slugify, appendToSection } = Taski.markdown;
+const { checklist, checklistProgress, getTitle, parseFrontmatter, setCheckbox, setField, sectionItems, sectionLinks, setSectionItems, slugify, appendToSection } = Taski.markdown;
 const { basename, dirname, join, relativeLink, resolveRelative } = Taski.path;
 const { NotFoundError } = Taski.storage;
 
-const STATUSES = ['todo', 'doing', 'blocked', 'done', 'cancelled'];
+/** Open statuses of a project that lists none, in board order; the first is where new tasks start. */
+const OPEN_STATUSES = ['todo', 'doing', 'blocked'];
+/** Closed statuses of a project that lists none. */
+const CLOSED_STATUSES = ['done', 'cancelled'];
+const STATUSES = [...OPEN_STATUSES, ...CLOSED_STATUSES];
+/** Effort points: whole numbers from 1 to 10 (the spec's Scale). */
+const MIN_POINTS = 1;
+const MAX_POINTS = 10;
+
 /** Priorities of a project that lists none, highest first. */
 const DEFAULT_PRIORITIES = ['high', 'normal', 'low'];
 /** The "Linear-style" preset offered in a project's Settings. */
@@ -19,9 +27,8 @@ const SCALE = ['1', '2', '3', '4', '5'];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * A project's task statuses, from its README frontmatter:
- * `statuses` (in board order), `active-statuses` (work in progress) and
- * `closed-statuses` (finished). Every other status counts as open.
+ * A project's task statuses, from its README frontmatter: `task-statuses-open` (in board order; a task
+ * is in progress, "active", in any open status after the first) and `task-statuses-closed` (finished).
  * @typedef {Object} Workflow
  * @property {string[]} statuses
  * @property {Set<string>} active
@@ -39,19 +46,23 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
  */
 
 /**
- * Effort sizes from a project's `efforts` field, in order. Each item is a name with its points
+ * Effort sizes from a project's `task-efforts` field, in order. Each item is a name with its points
  * (`S=1, M=3, L=5`) or a bare number that is its own points (`1, 2, 3, 5, 8`). A name without
- * points counts as its position (1, 2, 3...).
+ * points counts as its position (1, 2, 3...). Points are whole numbers from 1 to 10: others are
+ * rounded and kept in that range, with a note in `problems`.
  * @param {string | undefined} value
+ * @param {string[]} [problems]
  * @returns {Effort[]}
  */
-function effortsFrom(value) {
+function effortsFrom(value, problems = []) {
   /** @type {Effort[]} */
   const out = [];
   splitList(value || DEFAULT_EFFORTS).forEach((item, i) => {
     const m = /^(.+?)\s*=\s*(\d+(?:\.\d+)?)$/.exec(item);
     const name = m ? m[1] : item;
-    const points = m ? Number(m[2]) : /^\d+(\.\d+)?$/.test(item) ? Number(item) : i + 1;
+    const given = m ? Number(m[2]) : /^\d+(\.\d+)?$/.test(item) ? Number(item) : i + 1;
+    const points = Math.min(MAX_POINTS, Math.max(MIN_POINTS, Math.round(given)));
+    if (points !== given) problems.push(`${name} counts as ${points} (effort points are whole numbers from ${MIN_POINTS} to ${MAX_POINTS})`);
     if (!out.some((e) => e.name === name)) out.push({ name, points });
   });
   return out;
@@ -76,18 +87,16 @@ function splitList(value) {
  * @returns {Workflow}
  */
 function workflowFrom(fields = new Map()) {
-  const custom = splitList(fields.get('statuses'));
-  const statuses = custom.length ? custom : STATUSES;
-  const pick = (/** @type {string} */ key, /** @type {string[]} */ fallback) => {
-    const given = splitList(fields.get(key)).filter((s) => statuses.includes(s));
-    return given.length ? given : statuses.filter((s) => fallback.includes(s));
+  const priorities = splitList(fields.get('task-priorities'));
+  const given = splitList(fields.get('task-statuses-open'));
+  const closedGiven = splitList(fields.get('task-statuses-closed'));
+  const open = given.length ? given : OPEN_STATUSES.filter((s) => !closedGiven.includes(s));
+  const closed = (closedGiven.length ? closedGiven : CLOSED_STATUSES).filter((s) => !open.includes(s));
+  const statuses = [...(open.length ? open : ['todo']), ...closed];
+  return {
+    statuses, active: new Set(open.slice(1)), closed: new Set(closed), initial: statuses[0],
+    priorities: priorities.length ? priorities : DEFAULT_PRIORITIES, efforts: effortsFrom(fields.get('task-efforts')),
   };
-  let closed = pick('closed-statuses', ['done', 'cancelled']);
-  if (!closed.length && statuses.length > 1) closed = [statuses[statuses.length - 1]];
-  const active = pick('active-statuses', ['doing']).filter((s) => !closed.includes(s));
-  const initial = statuses.find((s) => !active.includes(s) && !closed.includes(s)) || statuses[0];
-  const priorities = splitList(fields.get('priorities'));
-  return { statuses, active: new Set(active), closed: new Set(closed), initial, priorities: priorities.length ? priorities : DEFAULT_PRIORITIES, efforts: effortsFrom(fields.get('efforts')) };
 }
 
 const DEFAULT_WORKFLOW = workflowFrom();
@@ -120,82 +129,62 @@ function priorityOrder(wf, priority) {
  * @property {string} name
  * @property {string} due     `YYYY-MM-DD`, or empty.
  * @property {boolean} listed  In the project README's `milestones`, not only used by tasks.
- * @property {string} [reward]  What reaching it gives, from the README's `## Milestones` section.
+ * @property {string} [reward]  Its notes: what it is about or what reaching it gives, from the README's `## Milestones` item.
  */
 
 /**
- * Rewards of milestones from a project README's `## Milestones` section, one per list item:
- * `- MVP: waitlist open, first signups`. The name may be in bold: `- **MVP**: ...`.
+ * One item of a `## Milestones` or `## Epics` list: `- MVP (2026-12-01): notes`, `- Billing: notes`, `- Beta`.
+ * @param {string} item
+ * @returns {{name: string, due: string, notes: string} | null}
+ */
+function listEntry(item) {
+  const m = /^([^:(]+?)\s*(?:\((\d{4}-\d{2}-\d{2})\))?\s*(?::\s*(.*))?$/.exec(item.trim());
+  return m ? { name: m[1].trim(), due: m[2] || '', notes: (m[3] || '').trim() } : null;
+}
+
+/**
+ * Notes of milestones (or, with `heading`, of epics) from a project README's section, one per list item:
+ * `- MVP: waitlist open, first signups`.
  * @param {string} text  Project README.
+ * @param {string} [heading]
  * @returns {Map<string, string>}
  */
-function milestoneRewards(text) {
+function milestoneRewards(text, heading = 'Milestones') {
   /** @type {Map<string, string>} */
   const out = new Map();
-  for (const item of sectionItems(text, 'Milestones')) {
-    const m = /^(?:\*\*(.+?)\*\*|([^:]+?))\s*(?::|—|–)\s*(.+)$/.exec(item);
-    if (m) {
-      const name = (m[1] || m[2]).trim();
-      if (name && !out.has(name)) out.set(name, m[3].trim());
-    }
+  for (const item of sectionItems(text, heading)) {
+    const e = listEntry(item);
+    if (e && e.notes && !out.has(e.name)) out.set(e.name, e.notes);
   }
   return out;
-}
-
-/**
- * One line of a project's goal history (the README's `## Goal log` list, oldest first):
- * `- 2026-12-05 confidence: 3 → 2 — payment provider unclear`, `- 2026-12-20 MVP due: 2026-12-14 → 2027-01-16`,
- * or a plain check-in `- 2026-12-05 check-in — still on track`.
- * @typedef {Object} GoalLogEntry
- * @property {string} date   `YYYY-MM-DD`
- * @property {string} field  `value`, `confidence`, `reward`, `<milestone> due`, or `check-in`.
- * @property {string} from   Old value (empty for a check-in; `none` when it was not set).
- * @property {string} to
- * @property {string} note
- */
-
-/** @param {string} text  Project README. @returns {GoalLogEntry[]} */
-function goalLog(text) {
-  /** @type {GoalLogEntry[]} */
-  const out = [];
-  for (const item of sectionItems(text, 'Goal log')) {
-    const m = /^(\d{4}-\d{2}-\d{2})\s+(.+)$/.exec(item);
-    if (!m || !DATE_RE.test(m[1])) continue;
-    const dash = m[2].indexOf(' — ');
-    const head = dash < 0 ? m[2] : m[2].slice(0, dash);
-    const note = dash < 0 ? '' : m[2].slice(dash + 3).trim();
-    const colon = head.indexOf(':');
-    const change = colon < 0 ? null : /^(.*?)\s*(?:→|->)\s*(.*)$/.exec(head.slice(colon + 1).trim());
-    const field = (change ? head.slice(0, colon) : head).trim();
-    if (field) out.push({ date: m[1], field, from: change ? change[1].trim() : '', to: change ? change[2].trim() : '', note });
-  }
-  return out;
-}
-
-/**
- * A goal log line, for appendToSection(readme, 'Goal log', line). Empty from/to are written as `none`.
- * @param {{date: string, field: string, from?: string, to?: string, note?: string}} e
- */
-function goalLogLine({ date, field, from = '', to = '', note = '' }) {
-  const clean = (/** @type {string} */ s) => s.replace(/\s+/g, ' ').replace(/ — /g, ' - ').trim();
-  const change = field === 'check-in' ? '' : `: ${clean(from) || 'none'} → ${clean(to) || 'none'}`;
-  return `- ${date} ${clean(field)}${change}${clean(note) ? ` — ${clean(note)}` : ''}`;
 }
 
 /**
  * Milestones from the project README's `milestones` field, in order. Each item
  * is a name, optionally followed by a due date in brackets: `MVP (2026-11-30), 1.0`.
+ * Without that field, the README's `## Milestones` list: `- MVP (2026-11-30): notes`.
+ * Notes come from that list either way.
  * @param {Map<string, string>} [fields]  Project README frontmatter.
+ * @param {string} [text]  The README, for its `## Milestones` section.
  * @returns {Milestone[]}
  */
-function milestonesFrom(fields = new Map()) {
+function milestonesFrom(fields = new Map(), text = '') {
   /** @type {Map<string, Milestone>} */
   const out = new Map();
-  for (const item of splitList(fields.get('milestones'))) {
-    const m = /^(.*?)\s*\((\d{4}-\d{2}-\d{2})\)$/.exec(item);
-    const name = m ? m[1] : item;
-    if (name && !out.has(name)) out.set(name, { name, due: m ? m[2] : '', listed: true });
+  if (fields.has('milestones') || !text) {
+    for (const item of splitList(fields.get('milestones'))) {
+      const m = /^(.*?)\s*\((\d{4}-\d{2}-\d{2})\)$/.exec(item);
+      const name = m ? m[1] : item;
+      if (name && !out.has(name)) out.set(name, { name, due: m ? m[2] : '', listed: true });
+    }
+  } else {
+    for (const item of sectionItems(text, 'Milestones')) {
+      const e = listEntry(item);
+      if (e && !out.has(e.name)) out.set(e.name, { name: e.name, due: e.due, listed: true });
+    }
   }
+  const notes = text ? milestoneRewards(text) : new Map();
+  for (const m of out.values()) if (notes.has(m.name)) m.reward = notes.get(m.name);
   return [...out.values()];
 }
 
@@ -205,15 +194,22 @@ function milestonesFrom(fields = new Map()) {
  * @typedef {Object} Epic
  * @property {string} name
  * @property {boolean} listed  In the project README's `epics`, not only used by tasks.
+ * @property {string} [notes]  What it covers, from the README's `## Epics` item.
  */
 
 /**
- * Epics from the project README's `epics` field, in order: `Auth, Billing`.
+ * Epics from the project README's `epics` field, in order: `Auth, Billing`. Without that field, the
+ * README's `## Epics` list: `- Billing: notes`. Notes come from that list either way.
  * @param {Map<string, string>} [fields]  Project README frontmatter.
+ * @param {string} [text]  The README, for its `## Epics` section.
  * @returns {Epic[]}
  */
-function epicsFrom(fields = new Map()) {
-  return [...new Set(splitList(fields.get('epics')))].map((name) => ({ name, listed: true }));
+function epicsFrom(fields = new Map(), text = '') {
+  const names = fields.has('epics') || !text
+    ? splitList(fields.get('epics'))
+    : sectionItems(text, 'Epics').map((i) => listEntry(i)?.name || '').filter(Boolean);
+  const notes = text ? milestoneRewards(text, 'Epics') : new Map();
+  return [...new Set(names)].map((name) => Object.assign({ name, listed: true }, notes.has(name) ? { notes: notes.get(name) } : {}));
 }
 
 /**
@@ -255,15 +251,15 @@ function statusKind(wf, status) {
  * @property {string} created     `YYYY-MM-DD` the task was created, or empty.
  * @property {string} started     `YYYY-MM-DD` it first moved to an active status, or empty.
  * @property {string} finished    `YYYY-MM-DD` it moved to a closed status, or empty while open.
- * @property {string} effort      One of the project's `efforts` (like `M` or `3`), or empty.
+ * @property {string} effort      One of the project's `task-efforts` (like `M` or `3`), or empty.
  * @property {string} milestone   Name of the project milestone, or empty.
  * @property {string} epic        Name of the project epic, or empty.
- * @property {string[]} tags
- * @property {{done: number, total: number}} progress
+ * @property {string[]} tags        The task's `labels`.
+ * @property {{done: number, total: number}} progress  Checklist items done, of the ones not cancelled.
  * @property {RelatedFile[]} files
- * @property {string[]} blockedBy   Tasks named in this task's own `blocked-by` field, as written.
- * @property {string[]} blocks      Tasks named in its `blocks` field.
- * @property {string[]} related     Tasks named in its `related` field.
+ * @property {string[]} blockedBy   Tasks named in this task's own `blocked-by` field (or `## Blocked by` list), as written.
+ * @property {string[]} blocks      Tasks named in its `blocks` field (or `## Blocks` list).
+ * @property {string[]} related     Tasks named in its `related` field (or `## Related` list).
  * @property {Relations} relations  Both directions, resolved by `linkRelations` once the workspace is loaded.
  */
 
@@ -329,6 +325,7 @@ function parseTask(path, text, rev, updated = 0) {
   const name = basename(path);
   const slug = /^readme\.md$/i.test(name) ? basename(dirname(path)) : name.replace(/\.md$/i, '');
   const items = checklist(text);
+  const relation = (/** @type {string} */ key) => (fm.fields.has(key) ? splitList(fm.fields.get(key)) : relationItems(text, key));
   return {
     path,
     slug,
@@ -336,7 +333,7 @@ function parseTask(path, text, rev, updated = 0) {
     rev,
     updated,
     fields: fm.fields,
-    title: getTitle(fm.body) || slug,
+    title: (fm.fields.get('title') || '').trim() || getTitle(fm.body) || slug,
     status: fm.fields.get('status') || 'todo',
     priority: fm.fields.get('priority') || '',
     due: fm.fields.get('due') || '',
@@ -346,14 +343,92 @@ function parseTask(path, text, rev, updated = 0) {
     effort: (fm.fields.get('effort') || '').trim(),
     milestone: fm.fields.get('milestone') || '',
     epic: fm.fields.get('epic') || '',
-    tags: (fm.fields.get('tags') || '').split(',').map((t) => t.trim()).filter(Boolean),
-    progress: { done: items.filter((i) => i.done).length, total: items.length },
-    blockedBy: splitList(fm.fields.get('blocked-by')),
-    blocks: splitList(fm.fields.get('blocks')),
-    related: splitList(fm.fields.get('related')),
+    tags: splitList(fm.fields.get('labels')),
+    progress: checklistProgress(items),
+    blockedBy: relation('blocked-by'),
+    blocks: relation('blocks'),
+    related: relation('related'),
     relations: { blockedBy: [], blocks: [], related: [], missing: [] },
-    files: sectionLinks(text, 'Files').map((l) => ({ text: l.text, href: l.href, path: resolveRelative(path, l.href) })),
+    files: fileLinks(fm.fields, text).map((l) => ({ text: l.text, href: l.href, path: resolveRelative(path, l.href) })),
   };
+}
+
+/** The `## Heading` a list field may be written under instead: `blocked-by` → `Blocked by`. @param {string} key */
+function sectionHeading(key) {
+  return (key.charAt(0).toUpperCase() + key.slice(1)).replace(/-/g, ' ');
+}
+
+/**
+ * Task names in a relation section (`## Blocked by`, `## Blocks`, `## Related`), one per list item.
+ * An item may be a plain name (`other-task`, `project/other-task`) or a link to the task.
+ * @param {string} text
+ * @param {string} key  `blocked-by`, `blocks` or `related`.
+ */
+function relationItems(text, key) {
+  return [...new Set(sectionItems(text, sectionHeading(key)).map((item) => {
+    const link = /\[[^\]]*\]\(([^)\s]+)\)/.exec(item);
+    if (!link) return item.trim();
+    const parts = link[1].replace(/[#?].*$/, '').replace(/\/+$/, '').split('/').filter((p) => p && p !== '.' && p !== '..');
+    if (/^readme\.md$/i.test(parts[parts.length - 1] || '')) parts.pop();
+    return (parts[parts.length - 1] || '').replace(/\.md$/i, '');
+  }).filter(Boolean))];
+}
+
+/**
+ * Links a file lists in its `files` frontmatter field (comma-separated paths or URLs), else in its `## Files` section.
+ * @param {Map<string, string>} fields
+ * @param {string} text
+ * @returns {{text: string, href: string}[]}
+ */
+function fileLinks(fields, text) {
+  if (fields.has('files')) return splitList(fields.get('files')).map((href) => ({ text: '', href }));
+  return sectionLinks(text, 'Files');
+}
+
+/**
+ * Links a README lists under `key` in its frontmatter (`projects: ./a/, ./b/`), else in its `## Heading` section.
+ * @param {Map<string, string>} fields
+ * @param {string} text
+ * @param {string} key      `projects`, `tasks` or `files`.
+ * @param {string} heading  `Projects`, `Tasks` or `Files`.
+ * @returns {{text: string, href: string}[]}
+ */
+function listLinks(fields, text, key, heading) {
+  if (fields.has(key)) return splitList(fields.get(key)).map((href) => ({ text: '', href }));
+  return sectionLinks(text, heading);
+}
+
+/**
+ * Add a link to a README's list: to its frontmatter field when the file keeps the list there, else as
+ * `- [title](href)` at the end of its `## Heading` section (created when missing).
+ * @param {string} text
+ * @param {string} key
+ * @param {string} heading
+ * @param {string} href
+ * @param {string} title
+ */
+function addListLink(text, key, heading, href, title) {
+  const fields = parseFrontmatter(text).fields;
+  if (fields.has(key)) return setField(text, key, [...splitList(fields.get(key)), href].join(', '));
+  return appendToSection(text, heading, `- [${title.replace(/[[\]]/g, '')}](${href})`);
+}
+
+/**
+ * Write a task field where the file keeps it: a relation (`blocked-by`, `blocks`, `related`) written as a
+ * section stays in its section, anything else goes to the frontmatter (the task's `tags` are its `labels`).
+ * An empty value removes it.
+ * @param {string} text
+ * @param {string} key
+ * @param {string} value
+ */
+function writeTaskField(text, key, value) {
+  if (key === 'tags') key = 'labels';
+  const v = value.trim();
+  const fields = parseFrontmatter(text).fields;
+  if (key in RELATION_KEYS && !fields.has(key) && sectionItems(text, sectionHeading(key)).length) {
+    return setSectionItems(text, sectionHeading(key), splitList(v));
+  }
+  return setField(text, key, v ? v : null);
 }
 
 /**
@@ -367,6 +442,7 @@ async function loadTask(storage, path) {
 
 /** Frontmatter field of each relation. */
 const RELATION_FIELDS = { blockedBy: 'blocked-by', blocks: 'blocks', related: 'related' };
+const RELATION_KEYS = { 'blocked-by': true, blocks: true, related: true };
 const RELATION_INVERSE = { blockedBy: 'blocks', blocks: 'blockedBy', related: 'related' };
 
 /**
@@ -433,7 +509,7 @@ async function saveTask(storage, task, text) {
  * @param {string} value  Empty string removes the field.
  */
 function setTaskField(storage, task, key, value) {
-  return saveTask(storage, task, setField(task.text, key, value.trim() ? value.trim() : null));
+  return saveTask(storage, task, writeTaskField(task.text, key, value));
 }
 
 /**
@@ -453,7 +529,7 @@ function setTaskStatus(storage, task, wf, status) {
  * @param {import('./storage/storage.js').Storage} storage
  * @param {Task} task
  * @param {number} n
- * @param {boolean} done
+ * @param {boolean | import('./markdown.js').CheckState} done
  */
 function setTaskCheck(storage, task, n, done) {
   return saveTask(storage, task, setCheckbox(task.text, n, done));
@@ -528,7 +604,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
   // Without a choice, new tasks start as "normal" when the project lists it, else with no priority.
   const wf = project.workflow || DEFAULT_WORKFLOW;
   if (priority === undefined) priority = wf.priorities.includes('normal') ? 'normal' : '';
-  const front = ['type: task', `status: ${status}`];
+  const front = [`status: ${status}`];
   if (priority) front.push(`priority: ${priority}`);
   if (due) front.push(`due: ${due}`);
   front.push(`created: ${today()}`);
@@ -536,7 +612,7 @@ async function createTask(storage, project, { title, singleFile = false, status 
   if (kind === 'active') front.push(`started: ${today()}`);
   if (kind === 'closed') front.push(`finished: ${today()}`);
   if (effort) front.push(`effort: ${effort}`);
-  if (tags.length) front.push(`tags: ${tags.join(', ')}`);
+  if (tags.length) front.push(`labels: ${tags.join(', ')}`);
   if (milestone) front.push(`milestone: ${milestone}`);
   if (epic) front.push(`epic: ${epic}`);
   const text = ['---', ...front, '---', '', `# ${title}`, '', ...(description.trim() ? [description.trim(), ''] : []), ''].join('\n');
@@ -545,18 +621,20 @@ async function createTask(storage, project, { title, singleFile = false, status 
   const { rev } = await storage.write(path, text, { create: true });
 
   const readme = project.readmePath;
-  const link = `- [${title.replace(/[[\]]/g, '')}](${relativeLink(readme, path)})`;
+  const href = relativeLink(readme, path);
   if (project.readme) {
-    await storage.write(readme, appendToSection(project.readme.text, 'Tasks', link), { rev: project.readme.rev });
+    await storage.write(readme, addListLink(project.readme.text, 'tasks', 'Tasks', href, title), { rev: project.readme.rev });
   } else {
-    const fresh = ['---', 'type: project', 'status: active', '---', '', `# ${project.title}`, '', '## Tasks', '', link, ''].join('\n');
+    const fresh = [`# ${project.title}`, '', '## Tasks', '', `- [${title.replace(/[[\]]/g, '')}](${href})`, ''].join('\n');
     await storage.write(readme, fresh, { create: true });
   }
   return parseTask(path, text, rev, Date.now());
 }
 
 Taski.tasks = {
-  STATUSES, DEFAULT_PRIORITIES, LINEAR_PRIORITIES, DEFAULT_EFFORTS, SCALE, priorityRank, effortsFrom, effortPoints, milestoneRewards, goalLog, goalLogLine, statusDates, setTaskStatus, dateField, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
-  RELATION_FIELDS, linkRelations, isBlocked, parseTask, loadTask, saveTask, setTaskField, setTaskCheck, compareTasks, taskComparator, today, exists, createTask,
+  STATUSES, OPEN_STATUSES, CLOSED_STATUSES, MIN_POINTS, MAX_POINTS,
+  DEFAULT_PRIORITIES, LINEAR_PRIORITIES, DEFAULT_EFFORTS, SCALE, priorityRank, effortsFrom, effortPoints, milestoneRewards, listEntry, statusDates, setTaskStatus, dateField, DEFAULT_WORKFLOW, splitList, workflowFrom, milestonesFrom, formatMilestones, epicsFrom, statusKind, statusRank,
+  RELATION_FIELDS, linkRelations, isBlocked, parseTask, loadTask, saveTask, writeTaskField, setTaskField, setTaskCheck, compareTasks, taskComparator, today, exists, createTask,
+  listLinks, addListLink, fileLinks, relationItems, sectionHeading,
 };
 })(window.Taski = window.Taski || {});

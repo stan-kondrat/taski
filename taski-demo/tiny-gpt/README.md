@@ -1,5 +1,4 @@
 ---
-type: project
 status: active
 ---
 

@@ -16,12 +16,15 @@
         Taski
       </a>
       <nav>
-        <a href="demo/">Demo</a>
-        <a href="releases/">Download</a>
         <a class="hide-sm" href="#motivation">Motivation engine</a>
         <a class="hide-sm" href="#agents">AI assistants</a>
         <a class="hide-sm" href="#how">How it works</a>
         <a class="hide-sm" href="#privacy">Privacy</a>
+        <span class="nav-sep hide-sm" aria-hidden="true"></span>
+        <a href="demo/">Demo</a>
+        <a href="app/">App</a>
+        <a href="releases/">Download</a>
+        <a href="specs/">Specs</a>
         <a href="https://github.com/stan-kondrat/taski">GitHub</a>
       </nav>
     </header>
@@ -52,11 +55,10 @@
       <div class="file" aria-label="The first task above is this Markdown file">
         <div class="bar">homelab/tasks/k3s-cluster/README.md</div>
 <pre><span class="k">---
-type: task
 status:</span> doing
 <span class="k">priority:</span> high
 <span class="k">due:</span> 2026-11-09
-<span class="k">tags:</span> kubernetes, raspberry-pi
+<span class="k">labels:</span> kubernetes, raspberry-pi
 <span class="k">---</span>
 
 <span class="h"># Run a k3s cluster on the Pis</span>
@@ -106,8 +108,7 @@ status:</span> doing
         <div class="card"><h3>Project health</h3><p>Moving, slowing, stagnating, overdue milestone or possibly abandoned — with up to three insights, each with one thing to try.</p></div>
         <div class="card"><h3>Milestones as quests</h3><p>“Finish 2 tasks → waitlist open.” A burn-up chart shows points done, the pace your date needs, and where your pace lands.</p></div>
         <div class="card"><h3>Effort like story points</h3><p>Size tasks S/M/L or 1, 2, 3, 5, 8 — your scale per project — and track progress in points, not only in tasks.</p></div>
-        <div class="card"><h3>Goal check-ins</h3><p>When a date keeps slipping, scope grows or traction drops, Taski asks you to check in. Every change of value, confidence, reward or date goes to a dated goal log in the README.</p></div>
-        <div class="card"><h3>Same answers for AI agents</h3><p>MCP tools give agents the same numbers: <code>whats_next</code>, <code>review_project</code>, <code>goal_review</code>. Agents explain and act on them instead of guessing their own.</p></div>
+        <div class="card"><h3>Same answers for AI agents</h3><p>MCP tools give agents the same numbers: <code>read_project</code> with <code>review</code>. Agents explain and act on them instead of guessing their own.</p></div>
       </div>
 
       <h3 class="sub">The math behind it</h3>
@@ -220,7 +221,7 @@ status:</span> doing
         <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span><h3>A folder on your computer</h3><p>Point Claude Code, Codex, Cursor or a desktop assistant&rsquo;s filesystem connector at the folder. It reads <code>AGENTS.md</code> and edits tasks like any other file.</p></div>
         <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 4h7l6 10.5-3.5 5.5H6L2.5 14.5z"/><path d="M8.5 4l6 10.5H2.5M15.5 4 9.5 14.5 6 20M14.5 14.5 18 20"/></svg></span><h3>Google Drive</h3><p>Keep the workspace in Drive and connect your assistant&rsquo;s Google Drive connector. It reads your projects and tasks; whether it can also edit them depends on the connector.</p></div>
         <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19a4.5 4.5 0 0 1-.7-8.95A6 6 0 0 1 17.8 9.5 4.75 4.75 0 0 1 17.5 19z"/></svg></span><h3>Any cloud file storage</h3><p>Dropbox, OneDrive, iCloud Drive or any folder that syncs. To Taski and to your assistant it is a normal folder, so you can pick up on any device.</p></div>
-        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg></span><h3>Taski MCP server</h3><p>Agents get task tools that check every value against your project and refuse stale writes, plus the same <code>whats_next</code> and <code>goal_review</code> answers you see.</p><pre class="snippet">python3 server.py --mcp --root ~/tasks</pre></div>
+        <div class="card connect-card"><span class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg></span><h3>Taski MCP server</h3><p>Agents get task tools that check every value against your project and refuse stale writes, plus <code>read_project</code> with the same review you see.</p><pre class="snippet">python3 server.py --mcp --root ~/tasks</pre></div>
       </div>
     </section>
 

@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: normal
 created: 2026-10-30
-tags: format
+labels: format
 milestone: 1.0
 ---
 

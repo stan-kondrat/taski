@@ -1,5 +1,4 @@
 ---
-type: task
 status: todo
 epic: Sync
 ---

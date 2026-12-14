@@ -1,9 +1,8 @@
 ---
-type: task
-status: backlog
+status: todo
 priority: normal
 created: 2026-10-30
-tags: ui
+labels: ui
 milestone: 1.0
 ---
 

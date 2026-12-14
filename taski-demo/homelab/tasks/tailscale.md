@@ -1,9 +1,8 @@
 ---
-type: task
 status: done
 priority: normal
 created: 2026-10-15
-tags: networking
+labels: networking
 effort: S
 started: 2026-10-16
 finished: 2026-10-18

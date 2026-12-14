@@ -1,9 +1,8 @@
 ---
-type: task
 status: done
 priority: normal
 created: 2026-10-05
-tags: research
+labels: research
 effort: M
 milestone: MVP
 started: 2026-10-06

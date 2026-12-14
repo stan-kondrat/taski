@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: high
 created: 2026-11-02
-tags: zigbee
+labels: zigbee
 effort: M
 blocked-by: homelab/k3s-cluster
 ---

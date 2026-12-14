@@ -115,11 +115,11 @@ async function listAttachments(storage, owner) {
  * @param {string} href   A URL, or a path relative to the owner file.
  */
 async function addLink(storage, owner, title, href) {
-  const line = `- [${title.replace(/[[\]]/g, '')}](${href})`;
+  // To the `files` frontmatter field when the file keeps its list there, else to `## Files`.
   if (owner.entry) {
-    await storage.write(owner.file, appendToSection(owner.entry.text, 'Files', line), { rev: owner.entry.rev });
+    await storage.write(owner.file, Taski.tasks.addListLink(owner.entry.text, 'files', 'Files', href, title), { rev: owner.entry.rev });
   } else {
-    await storage.write(owner.file, appendToSection(owner.fresh ? owner.fresh() : '', 'Files', line), { create: true });
+    await storage.write(owner.file, Taski.tasks.addListLink(owner.fresh ? owner.fresh() : '', 'files', 'Files', href, title), { create: true });
   }
 }
 
@@ -208,7 +208,7 @@ function projectOwner(project) {
     entry: project.readme,
     links: project.files,
     skip: ['tasks'],
-    fresh: () => ['---', 'type: project', 'status: active', '---', '', `# ${project.title}`, '', '## Tasks', ''].join('\n'),
+    fresh: () => [`# ${project.title}`, '', '## Tasks', ''].join('\n'),
   };
 }
 

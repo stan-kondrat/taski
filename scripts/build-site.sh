@@ -2,6 +2,7 @@
 # Assemble the GitHub Pages site. Plain shell and Python standard library.
 #   /           landing/
 #   /releases/  download page + taski.html (single file) and taski.zip
+#   /specs/     the file format, rendered from schema/taski.schema.json
 #   /app/       taski.html + taski_src/          (opens the storage picker;
 #               its "Web folder" default points at the public demo)
 #   /demo/      taski.html + taski_src/ + taski-demo/ (reads the sample workspace over HTTP)
@@ -14,6 +15,7 @@ out="${1:-_site}"
 rm -rf "$out"
 mkdir -p "$out/app" "$out/demo"
 cp -R landing/. "$out/"
+cp schema/taski.schema.json "$out/specs/taski.schema.json"
 for dir in app demo; do
   cp taski.html "$out/$dir/index.html"
   cp -R taski_src "$out/$dir/taski_src"

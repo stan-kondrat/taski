@@ -1,7 +1,6 @@
 ---
-type: project
 status: active
-labels: kubernetes, raspberry-pi, networking, backups, monitoring
+task-labels: kubernetes, raspberry-pi, networking, backups, monitoring
 ---
 
 # Homelab
@@ -9,7 +8,7 @@ labels: kubernetes, raspberry-pi, networking, backups, monitoring
 Three Raspberry Pi 5 nodes and an old NUC in the closet. Goal: self-host the
 family photo library, a Git server and home automation, with backups I trust.
 
-## Sub-projects
+## Projects
 
 - [Home automation](./home-automation/)
 

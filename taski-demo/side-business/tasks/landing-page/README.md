@@ -1,10 +1,9 @@
 ---
-type: task
 status: doing
 priority: high
 due: 2026-11-02
 created: 2026-10-18
-tags: marketing, launch
+labels: marketing, launch
 effort: M
 milestone: MVP
 started: 2026-10-22

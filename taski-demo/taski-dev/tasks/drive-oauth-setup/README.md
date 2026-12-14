@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: high
 created: 2026-10-30
-tags: drive, deploy
+labels: drive, deploy
 milestone: MVP
 ---
 

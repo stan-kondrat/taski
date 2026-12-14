@@ -1,9 +1,8 @@
 ---
-type: task
 status: blocked
 priority: normal
 created: 2026-10-20
-tags: hardware, budget
+labels: hardware, budget
 ---
 
 # Rent a cloud GPU or keep the 3060?

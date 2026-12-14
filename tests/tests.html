@@ -148,7 +148,7 @@
 
     test('statusDates: started once, finished on close, cleared on reopen', () => {
       const { statusDates, workflowFrom } = Taski.tasks;
-      const wf = workflowFrom(new Map([['statuses', 'backlog, todo, doing, review, done, cancelled'], ['active-statuses', 'doing, review']]));
+      const wf = workflowFrom(new Map([['task-statuses-open', 'todo, doing, review'], ['task-statuses-closed', 'done, cancelled']]));
       const mk = (front) => parseTask('p/tasks/x.md', `---\n${front}\n---\n# X`, '');
       const day = '2026-12-05';
       eq(statusDates(wf, mk('status: todo'), 'doing', day), [['started', day]]);
@@ -166,36 +166,27 @@
       eq(effortsFrom('1, 2, 3, 5, 8').map((e) => e.points), [1, 2, 3, 5, 8]);
       eq(effortsFrom('XS, S=2, M'), [{ name: 'XS', points: 1 }, { name: 'S', points: 2 }, { name: 'M', points: 3 }]);
       eq([effortPoints(DEFAULT_WORKFLOW, 'L'), effortPoints(DEFAULT_WORKFLOW, 'XL'), effortPoints(DEFAULT_WORKFLOW, '')], [5, 0, 0]);
-      eq(workflowFrom(new Map([['efforts', 'S=2, L=13']])).efforts.map((e) => e.points), [2, 13]);
-    });
-
-    test('goalLog reads and writes the ## Goal log list', () => {
-      const { goalLog, goalLogLine } = Taski.tasks;
-      const text = '# P\n\n## Goal log\n\n- 2026-11-01 confidence: 3 → 2 — payment provider unclear\n- 2026-11-20 MVP due: 2026-12-01 -> 2026-12-14\n- 2026-12-01 check-in — on track\n- someday: not a date\n';
-      eq(goalLog(text), [
-        { date: '2026-11-01', field: 'confidence', from: '3', to: '2', note: 'payment provider unclear' },
-        { date: '2026-11-20', field: 'MVP due', from: '2026-12-01', to: '2026-12-14', note: '' },
-        { date: '2026-12-01', field: 'check-in', from: '', to: '', note: 'on track' },
-      ]);
-      eq(goalLogLine({ date: '2026-12-05', field: 'reward', from: '', to: '20 users', note: 'first — real' }), '- 2026-12-05 reward: none → 20 users — first - real');
-      eq(goalLogLine({ date: '2026-12-05', field: 'check-in', note: 'fine' }), '- 2026-12-05 check-in — fine');
-      eq(goalLog(`## Goal log\n\n${goalLogLine({ date: '2026-12-05', field: 'value', from: '3', to: '4' })}\n`)[0].to, '4');
+      // points are whole numbers from 1 to 10; others are kept in that range, with a note
+      const notes = [];
+      eq(effortsFrom('S=2, L=13, XS=0, M=2.5', notes).map((e) => e.points), [2, 10, 1, 3]);
+      eq(notes.length, 3);
+      eq(workflowFrom(new Map([['task-efforts', 'S=2, L=13']])).efforts.map((e) => e.points), [2, 10]);
+      eq(workflowFrom(new Map([['efforts', 'S=2, L=8']])).efforts.map((e) => e.points), [1, 3, 5]); // older names are not read
     });
 
     test('milestoneRewards reads the ## Milestones list', () => {
       const { milestoneRewards } = Taski.tasks;
-      const text = '---\ntype: project\n---\n# P\n\n## Milestones\n\n- **MVP**: waitlist open\n- Beta — first payment\n- 1.0\n\n## Tasks\n\n- Later: not a milestone\n';
+      const text = '# P\n\n## Milestones\n\n- MVP: waitlist open\n- Beta: first payment\n- 1.0\n\n## Tasks\n\n- Later: not a milestone\n';
       eq([...milestoneRewards(text)], [['MVP', 'waitlist open'], ['Beta', 'first payment']]);
     });
 
     // A project in memory for the motivation engine: `tasks` maps a slug to its frontmatter lines.
     const mkProject = (tasks, readme = {}) => {
       const { workflowFrom, milestonesFrom, linkRelations } = Taski.tasks;
-      const fields = new Map(Object.entries({ statuses: 'todo, doing, done, cancelled', ...readme }));
+      const fields = new Map(Object.entries({ 'task-statuses-open': 'todo, doing', 'task-statuses-closed': 'done, cancelled', ...readme }));
       const p = {
         path: 'p', status: readme.status || 'active', workflow: workflowFrom(fields), milestones: milestonesFrom(fields),
         value: Number(readme.value) || 0, confidence: Number(readme.confidence) || 0, reward: readme.reward || '',
-        goalLog: Taski.tasks.goalLog(`# P\n\n## Goal log\n\n${readme.log || ''}\n`),
         tasks: Object.entries(tasks).map(([slug, front]) => parseTask(`p/tasks/${slug}.md`, `---\n${front}\n---\n# ${slug}\n`, '')),
       };
       linkRelations([p]);
@@ -260,7 +251,7 @@
       }, { value: '5' });
       const s = projectSignals(p, TODAY);
       const found = projectInsights(p, s, TODAY, 10);
-      eq(found.map((i) => i.id), ['progress-starvation', 'large-without-steps', 'reward-unclear', 'goal-check-in']);
+      eq(found.map((i) => i.id), ['progress-starvation', 'large-without-steps', 'reward-unclear']);
       eq(found[0].title, 'No progress for 20 days');
       eq(found[0].suggestion, 'Finish one small task with a visible result: "small".');
       eq(found[1].tasks, ['p/tasks/big.md']);
@@ -285,7 +276,7 @@
       eq(ranked[1].reasons, ['overdue 2 days']);
       eq(ranked[2].reasons, ['unblocks 2 tasks']); // `low` (written here) and `wait` (written there)
       // a task whose status says it waits is not suggested either
-      const held = mkProject({ a: 'status: blocked\ncreated: 2026-12-01', b: 'status: todo\ncreated: 2026-12-01' }, { statuses: 'todo, blocked, doing, done' });
+      const held = mkProject({ a: 'status: blocked\ncreated: 2026-12-01', b: 'status: todo\ncreated: 2026-12-01' }, { 'task-statuses-open': 'todo, blocked, doing', 'task-statuses-closed': 'done' });
       eq(rankTasks(held, projectSignals(held, TODAY), TODAY).map((r) => r.task.slug), ['b']);
       eq([projectSignals(held, TODAY).ready, projectSignals(held, TODAY).blocked], [1, 1]);
     });
@@ -345,35 +336,29 @@
         lo: 'status: todo\npriority: low\neffort: M\nmilestone: MVP\ncreated: 2026-12-01',
         lo2: 'status: todo\npriority: low\neffort: L\nmilestone: MVP\ncreated: 2026-12-02',
         go: 'status: doing\npriority: low\neffort: S\nmilestone: MVP\ncreated: 2026-11-01',
-      }, { milestones: 'MVP (2026-12-15)', log: '- 2026-11-01 MVP due: 2026-11-20 → 2026-12-01\n- 2026-11-25 MVP due: 2026-12-01 → 2026-12-15' });
+      }, { milestones: 'MVP (2026-12-15)' });
       const s = projectSignals(p, TODAY);
       const mvp = s.milestones[0];
       eq([mvp.state, mvp.pointsLeft, mvp.fit], ['late', 14, 0.36]);
       eq(mvp.fix, { moveTo: '2027-01-02', cutPoints: 9, cutTasks: ['p/tasks/lo2.md', 'p/tasks/lo.md', 'p/tasks/hi.md'] });
-      eq([mvp.added, mvp.doneRecently, mvp.slips], [13, 0, 2]);
+      eq([mvp.added, mvp.doneRecently], [13, 0]);
       const ids = projectInsights(p, s, TODAY, 100).map((i) => i.id);
-      eq(ids, ['milestone-late', 'date-slipping', 'scope-growing', 'large-without-steps']);
+      eq(ids, ['milestone-late', 'scope-growing', 'large-without-steps']);
     });
 
-    test('motivation: TMT factors, lever and goal review', () => {
-      const { projectSignals, goalReview } = Taski.motivation;
+    test('motivation: TMT factors, lever and goal insights', () => {
+      const { projectSignals, projectInsights } = Taski.motivation;
       const p = mkProject({
         a: 'status: done\neffort: M\nfinished: 2026-12-01',
         t: 'status: todo\nmilestone: MVP\ncreated: 2026-12-01',
       }, { milestones: 'MVP (2026-12-25)', value: '5', confidence: '2', reward: 'a launch' });
       const s = projectSignals(p, TODAY);
       // pace 3/28; 3 left -> 28 days -> Jan 2 (D = 28); needed 3/20 -> fit 0.71
-      eq(s.motivation, { score: 18, expectancy: 0.28, evidence: 0.71, value: 1, delay: 28, gamma: 0.02, focus: 1, lever: 'expectancy' });
-      const g = goalReview(p, s, TODAY);
-      eq([g.checkInDue, g.reasons], [true, ['milestone-late', 'low-confidence', 'goal-check-in']]);
-      const calm = mkProject({ a: 'status: done\nfinished: 2026-12-01', t: 'status: todo\ncreated: 2026-12-01' }, { log: '- 2026-12-01 check-in' });
-      eq(goalReview(calm, projectSignals(calm, TODAY), TODAY), { checkInDue: false, reasons: [], log: [{ date: '2026-12-01', field: 'check-in', from: '', to: '', note: '' }] });
+      eq(s.motivation, { score: 18, expectancy: 0.28, evidence: 0.71, onTrack: 3, value: 1, delay: 28, gamma: 0.02, focus: 1, lever: 'expectancy' });
+      eq(projectInsights(p, s, TODAY, 100).filter((i) => i.goal).map((i) => i.id), ['milestone-late', 'low-confidence']);
+      const calm = mkProject({ a: 'status: done\nfinished: 2026-12-01', t: 'status: todo\ncreated: 2026-12-01' });
+      eq(projectInsights(calm, projectSignals(calm, TODAY), TODAY, 100).filter((i) => i.goal), []);
       eq(projectSignals(calm, TODAY).motivation.lever, 'delay'); // no milestone ahead: D = 60
-      // a check-in quiets the questions for 7 days, whatever the reasons; they still show
-      const unsure = (log) => mkProject({ a: 'status: done\nfinished: 2026-12-01', t: 'status: todo\ncreated: 2026-12-01' }, { confidence: '2', log });
-      const due = (log) => { const p = unsure(log); const g = goalReview(p, projectSignals(p, TODAY), TODAY); return [g.checkInDue, g.reasons]; };
-      eq(due('- 2026-12-02 check-in — keep as is'), [false, ['low-confidence']]);
-      eq(due('- 2026-11-27 check-in — keep as is'), [true, ['low-confidence']]);
     });
 
     test('motivation: analyze the demo workspace', async () => {
@@ -396,20 +381,22 @@
     test('workflowFrom: defaults, custom statuses, closed and initial', () => {
       const { workflowFrom, DEFAULT_WORKFLOW, statusKind } = Taski.tasks;
       eq(DEFAULT_WORKFLOW.statuses, ['todo', 'doing', 'blocked', 'done', 'cancelled']);
-      eq([[...DEFAULT_WORKFLOW.active], [...DEFAULT_WORKFLOW.closed], DEFAULT_WORKFLOW.initial], [['doing'], ['done', 'cancelled'], 'todo']);
-      const wf = workflowFrom(new Map([['statuses', 'now, next, later, waiting, done, now'], ['active-statuses', 'now, nope']]));
-      eq([wf.statuses, [...wf.active], [...wf.closed], wf.initial], [['now', 'next', 'later', 'waiting', 'done'], ['now'], ['done'], 'next']);
-      const last = workflowFrom(new Map([['statuses', 'idea, building, shipped']]));
-      eq([[...last.active], [...last.closed], last.initial], [[], ['shipped'], 'idea']);
-      const set = workflowFrom(new Map([['statuses', 'a, b, c'], ['closed-statuses', 'b, c'], ['active-statuses', 'b']]));
+      // open statuses after the first count as in progress
+      eq([[...DEFAULT_WORKFLOW.active], [...DEFAULT_WORKFLOW.closed], DEFAULT_WORKFLOW.initial], [['doing', 'blocked'], ['done', 'cancelled'], 'todo']);
+      const two = workflowFrom(new Map([['task-statuses-open', 'backlog, building, review'], ['task-statuses-closed', 'shipped, review']]));
+      eq([two.statuses, [...two.active], [...two.closed], two.initial], [['backlog', 'building', 'review', 'shipped'], ['building', 'review'], ['shipped'], 'backlog']);
+      // older names (`open-statuses`, `statuses` with `active-statuses`) are not read: the defaults apply
+      const older = workflowFrom(new Map([['open-statuses', 'idea, doing'], ['statuses', 'now, next, done'], ['active-statuses', 'now']]));
+      eq(older.statuses, DEFAULT_WORKFLOW.statuses);
+      const set = workflowFrom(new Map([['task-statuses-open', 'a'], ['task-statuses-closed', 'b, c']]));
       eq([[...set.active], [...set.closed], statusKind(set, 'a'), statusKind(set, 'zzz')], [[], ['b', 'c'], 'open', 'open']);
     });
 
     test('compareTasks follows the project workflow', () => {
       const { workflowFrom, taskComparator } = Taski.tasks;
-      const wf = workflowFrom(new Map([['statuses', 'backlog, todo, doing, review, done'], ['active-statuses', 'doing, review']]));
+      const wf = workflowFrom(new Map([['task-statuses-open', 'backlog, doing, review'], ['task-statuses-closed', 'done']]));
       const mk = (status, title) => parseTask(`${title}.md`, `---\nstatus: ${status}\n---\n# ${title}`, '');
-      const sorted = [mk('done', 'e'), mk('weird', 'd'), mk('todo', 'c'), mk('backlog', 'b'), mk('review', 'a2'), mk('doing', 'a1')].sort(taskComparator(wf));
+      const sorted = [mk('done', 'e'), mk('weird', 'd'), mk('backlog', 'c'), mk('backlog', 'b'), mk('review', 'a2'), mk('doing', 'a1')].sort(taskComparator(wf));
       eq(sorted.map((t) => t.title), ['a1', 'a2', 'b', 'c', 'd', 'e']);
     });
 
@@ -417,7 +404,7 @@
       const { workflowFrom, DEFAULT_WORKFLOW, DEFAULT_PRIORITIES, priorityRank } = Taski.tasks;
       eq(DEFAULT_WORKFLOW.priorities, DEFAULT_PRIORITIES);
       eq(DEFAULT_PRIORITIES, ['high', 'normal', 'low']);
-      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low, high']]));
+      const wf = workflowFrom(new Map([['task-priorities', 'urgent, high, medium, low, high']]));
       eq(wf.priorities, ['urgent', 'high', 'medium', 'low']);
       // rank: 0 none, 1 highest … n lowest, a value the list lacks after all of them
       eq(['', 'urgent', 'low', 'normal'].map((p) => priorityRank(wf, p)), [0, 1, 4, 5]);
@@ -425,7 +412,7 @@
 
     test('compareTasks and sortTasks rank priorities; none goes last', () => {
       const { workflowFrom, taskComparator, priorityRank } = Taski.tasks;
-      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
+      const wf = workflowFrom(new Map([['task-priorities', 'urgent, high, medium, low']]));
       const mk = (priority, title) => parseTask(`${title}.md`, `---\nstatus: todo\n${priority === null ? '' : `priority: ${priority}\n`}---\n# ${title}`, '');
       const tasks = [mk(null, 'none'), mk('low', 'low'), mk('weird', 'weird'), mk('urgent', 'urgent'), mk('medium', 'medium'), mk('high', 'high')];
       eq([...tasks].sort(taskComparator(wf)).map((t) => t.title), ['urgent', 'high', 'medium', 'low', 'weird', 'none']);
@@ -440,7 +427,7 @@
     test('priority icons and classes follow the rank', () => {
       const { workflowFrom, DEFAULT_WORKFLOW } = Taski.tasks;
       const { priorityIcon, priorityClass } = Taski.views;
-      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
+      const wf = workflowFrom(new Map([['task-priorities', 'urgent, high, medium, low']]));
       const lit = (p) => (priorityIcon(wf, p).match(/<rect/g) || []).length - (priorityIcon(wf, p).match(/opacity/g) || []).length;
       eq(['high', 'medium', 'low'].map(lit), [3, 2, 1]);
       ok(priorityIcon(wf, 'urgent').includes('<circle'), 'the highest is "!"');
@@ -451,7 +438,7 @@
 
     test('priority and status counts follow the other active filters', () => {
       const { workflowFrom } = Taski.tasks;
-      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
+      const wf = workflowFrom(new Map([['task-priorities', 'urgent, high, medium, low']]));
       const mk = (title, status, priority) => ({ path: `p/tasks/${title}.md`, title, status, priority, tags: [], milestone: '', epic: '', due: '', files: [], progress: { done: 0, total: 0 },
         relations: { blockedBy: [], blocks: [], related: [] }, fields: new Map(), created: '', estimate: '' });
       const project = { path: 'p', title: 'P', readmePath: 'p/README.md', workflow: wf, labels: [], milestones: [], epics: [], parent: '', status: 'active', warnings: [], writable: false,
@@ -476,7 +463,7 @@
 
     test('createTask starts as normal when listed, else with no priority', async () => {
       const { workflowFrom, DEFAULT_WORKFLOW, createTask } = Taski.tasks;
-      const wf = workflowFrom(new Map([['priorities', 'urgent, high, medium, low']]));
+      const wf = workflowFrom(new Map([['task-priorities', 'urgent, high, medium, low']]));
       const fs = memStorage({ 'p/README.md': '# P\n\n## Tasks\n' });
       const project = (workflow) => ({ path: 'p', title: 'P', readmePath: 'p/README.md', readme: { text: '# P\n\n## Tasks\n', rev: '0' }, workflow });
       await createTask(fs, project(DEFAULT_WORKFLOW), { title: 'One' });
@@ -529,8 +516,8 @@
     test('project workflow, labels and files load from the README', async () => {
       const s = memStorage({
         'README.md': '# WS\n\n## Projects\n\n- [P](./p/)\n',
-        'p/README.md': '---\ntype: project\nstatuses: next, now, done\nactive-statuses: now\nlabels: zeta, alpha\n---\n# P\n\n## Files\n\n- [Plan](./plan.md)\n- [Doc](https://docs.example.com/d)\n',
-        'p/tasks/a.md': '---\ntags: beta, alpha\n---\n# A\n',
+        'p/README.md': '---\ntask-statuses-open: next, now\ntask-statuses-closed: done\ntask-labels: zeta, alpha\n---\n# P\n\n## Files\n\n- [Plan](./plan.md)\n- [Doc](https://docs.example.com/d)\n',
+        'p/tasks/a.md': '---\nlabels: beta, alpha\n---\n# A\n',
         'p/tasks/b.md': '---\nstatus: now\n---\n# B\n',
         'p/plan.md': '# Plan\n',
       });
@@ -592,8 +579,9 @@
       const app = tree.roots.find((p) => p.path === 'app');
       eq(tree.children(app).map((p) => p.path), ['api', 'web']);
       eq(tree.parentOf(tree.children(app)[0]).path, 'app');
+      // a README's own `parent` field is no longer read: the project that lists it decides
       const s = memStorage({ 'sub/README.md': '---\ntype: project\nparent: app/\n---\n# Sub\n' });
-      eq((await Taski.projects.loadProject(s, 'sub')).parent, 'app');
+      eq((await Taski.projects.loadProject(s, 'sub')).parent, '');
     });
 
     test('sub-projects inherit milestones and epics, and roll their tasks up', async () => {
@@ -607,6 +595,7 @@
       });
       const p = await Taski.projects.loadProject(s, 'p');
       const c = await Taski.projects.loadProject(s, 'c');
+      c.parent = 'p';
       Taski.projects.linkInheritance([p, c]);
       eq(c.inherited.milestones.map((m) => `${m.name}<${m.from}`), ['M1<p', 'M2<p']);
       eq(c.inherited.epics.map((e) => e.name), ['E']);
@@ -631,6 +620,7 @@
       });
       const p = await Taski.projects.loadProject(s, 'p');
       const c = await Taski.projects.loadProject(s, 'c');
+      c.parent = 'p';
       Taski.projects.linkInheritance([p, c]);
       const ctx = new Proxy({ storage: { canWrite: false }, workspace: { title: 'WS', projects: [p, c] } }, { get: (t, k) => (k in t ? t[k] : () => {}) });
       const ui = (scope) => ({ layout: 'list', filter: 'all', sort: 'default', query: '', labels: [], statuses: [], priorities: [], milestone: '', epic: '', blocked: '', tab: 'tasks', scope });
@@ -669,12 +659,33 @@
       }
     });
 
+    test('the root is a project when it has tasks of its own, the top-level projects\' parent', async () => {
+      const s = memStorage({
+        'README.md': '---\nmilestones: v1\n---\n# Homelab\n\n## Projects\n\n- [Lights](./lights/)\n\n## Tasks\n\n- [Cluster](./tasks/cluster.md)\n',
+        'tasks/cluster.md': '---\nstatus: doing\nmilestone: v1\n---\n# Cluster\n',
+        'lights/README.md': '# Lights\n',
+        'lights/tasks/bulbs.md': '---\nmilestone: v1\n---\n# Bulbs\n',
+      });
+      const ws = await loadWorkspace(s);
+      const root = ws.projects.find((p) => p.path === '');
+      eq([root.title, root.tasks.map((t) => t.path)], ['Homelab', ['tasks/cluster.md']]);
+      eq(ws.projects.map((p) => p.path).sort(), ['', 'lights']); // not tasks/
+      const tree = Taski.projects.projectTree(ws.projects);
+      eq([tree.roots.map((p) => p.path), tree.children(root).map((p) => p.path)], [[''], ['lights']]);
+      const lights = ws.projects.find((p) => p.path === 'lights');
+      eq(lights.inherited.milestones.map((m) => `${m.name}<${m.from}`), ['v1<']);
+      eq(Taski.projects.groupTasks(root, 'milestone', 'v1').map((x) => x.task.title).sort(), ['Bulbs', 'Cluster']);
+      // a workspace without tasks of its own is not a project
+      const plain = await loadWorkspace(memStorage({ 'README.md': '# WS\n\n## Projects\n\n- [Lights](./lights/)\n', 'lights/README.md': '# Lights\n' }));
+      eq(plain.projects.map((p) => p.path), ['lights']);
+    });
+
     test('sub-projects listed in a README, in any folder and at any depth', async () => {
       const s = memStorage({
         'README.md': '# WS\n\n## Projects\n\n- [Workshop](./workshop/)\n',
         'workshop/README.md': '---\ntype: project\nmilestones: v1\n---\n# Workshop\n\n## Projects\n\nSee [a task](./tasks/bench.md).\n\n- [RC airplane](./rc-airplane/README.md)\n- [Boat](../hobby/boat/)\n- [Shop](https://example.com/shop/)\n',
         'workshop/tasks/bench.md': '---\nmilestone: v1\n---\n# Bench\n',
-        'workshop/rc-airplane/README.md': '---\ntype: project\n---\n# RC airplane\n\n## Sub-projects\n\n- [ESC](/workshop/rc-airplane/esc/)\n',
+        'workshop/rc-airplane/README.md': '# RC airplane\n\n## Projects\n\n- [ESC](/workshop/rc-airplane/esc/)\n',
         'workshop/rc-airplane/tasks/esc-setup.md': '---\nstatus: done\nmilestone: v1\n---\n# ESC setup\n',
         'workshop/rc-airplane/esc/README.md': '---\ntype: project\n---\n# ESC\n',
         'workshop/rc-airplane/esc/tasks/solder.md': '---\nblocked-by: workshop/rc-airplane/esc-setup\n---\n# Solder\n',
@@ -694,12 +705,17 @@
       const tree = Taski.projects.projectTree(ws.projects);
       eq(tree.children(by('workshop')).map((p) => p.path).sort(), ['hobby/boat', 'workshop/rc-airplane']);
       eq(Taski.projects.groupTasks(by('workshop'), 'milestone', 'v1').map((x) => x.task.title).sort(), ['Bench', 'ESC setup', 'Hull']);
-      // a `parent` field wins over a list; a list entry below the project itself is ignored
+      // a `parent` field is not read (the list decides); a list entry below the project itself is ignored
       s.files.set('hobby/boat/README.md', '---\ntype: project\nparent: elsewhere\n---\n# Boat\n');
-      s.files.set('workshop/rc-airplane/esc/README.md', '---\ntype: project\n---\n# ESC\n\n## Sub-projects\n\n- [Up](../)\n');
+      s.files.set('workshop/rc-airplane/esc/README.md', '# ESC\n\n## Projects\n\n- [Up](../)\n');
       const again = await loadWorkspace(s);
       eq(again.projects.map((p) => `${p.path}<${p.parent}`).sort(),
-        ['hobby/boat<elsewhere', 'workshop/rc-airplane/esc<workshop/rc-airplane', 'workshop/rc-airplane<workshop', 'workshop<']);
+        ['hobby/boat<workshop', 'workshop/rc-airplane/esc<workshop/rc-airplane', 'workshop/rc-airplane<workshop', 'workshop<']);
+      // a `projects` field lists them instead of the section, and wins over it
+      s.files.set('workshop/README.md', '---\nprojects: ./rc-airplane/\n---\n# Workshop\n\n## Projects\n\n- [Boat](../hobby/boat/)\n');
+      const third = await loadWorkspace(s);
+      eq(third.projects.find((p) => p.path === 'workshop/rc-airplane').parent, 'workshop');
+      eq(third.projects.some((p) => p.path === 'hobby/boat'), false);
       eq(Taski.projects.linkedFolder('a/README.md', '/x/y/README.md'), 'x/y');
       eq(Taski.projects.linkedFolder('a/README.md', '../../x/'), null);
     });
@@ -719,7 +735,8 @@
       // a new sub-project is listed in its parent's README, with no `parent` field
       eq(await P.createProject(s, ws, 'Laser', 'home'), 'laser');
       eq(s.files.get('laser/README.md').includes('parent:'), false);
-      ok(s.files.get('home/README.md').endsWith('## Sub-projects\n\n- [Laser](../laser/)\n'), s.files.get('home/README.md'));
+      ok(s.files.get('home/README.md').endsWith('## Projects\n\n- [Laser](../laser/)\n'), s.files.get('home/README.md'));
+      eq(s.files.get('laser/README.md'), '# Laser\n\n## Tasks\n\n');
       ws = await loadWorkspace(s);
       eq(by('laser').parent, 'home');
       // move CNC to Home: out of Workshop's list, into Home's
@@ -729,9 +746,9 @@
       eq(s.files.get('workshop/cnc/README.md'), '---\ntype: project\n---\n# CNC\n');
       ws = await loadWorkspace(s);
       eq(by('workshop/cnc').parent, 'home');
-      // detach Boat: its field goes, Workshop's list loses it, the workspace README links its nested folder
+      // detach Boat: Workshop's list loses it, the workspace README links its nested folder; its own README is not touched
       await P.setProjectFields(s, by('workshop/boat'), { parent: '' }, { workspace: ws });
-      eq(s.files.get('workshop/boat/README.md'), '---\ntype: project\n---\n# Boat\n');
+      eq(s.files.get('workshop/boat/README.md'), '---\ntype: project\nparent: workshop\n---\n# Boat\n');
       ok(!s.files.get('workshop/README.md').includes('Boat'), s.files.get('workshop/README.md'));
       ok(s.files.get('README.md').includes('- [Boat](./workshop/boat/)'), s.files.get('README.md'));
       ws = await loadWorkspace(s);
@@ -776,11 +793,54 @@
       eq(isBlocked(again.projects[0].tasks.find((t) => t.title === 'A')), false);
     });
 
+    test('spec keys and sections: task- and motivation- keys, ## sections, checklist states', async () => {
+      const s = memStorage({
+        'p/README.md': '---\ntask-statuses-open: idea, building\ntask-statuses-closed: shipped\ntask-efforts: S=1, XL=13\ntask-labels: ui\nmotivation-importance: 3\n---\n# P\n\n'
+          + '## Milestones\n\n- MVP (2026-12-01): waitlist open\n- Beta\n\n## Epics\n\n- Billing: invoices\n\n'
+          + '## Motivation\n\n### Importance\n\n5\n\n### Confidence\n\n4\n\n### Reward\n\nA calmer week\n',
+        'p/tasks/a.md': '---\ntitle: Task A\nstatus: building\nlabels: bug\n---\n# Heading\n\n- [ ] open\n- [/] doing\n- [x] done\n- [-] dropped\n- [?] which?\n\n## Blocked by\n\n- b\n',
+        'p/tasks/b.md': '---\nstatus: idea\n---\n# B\n',
+      });
+      let p = await Taski.projects.loadProject(s, 'p');
+      eq([p.workflow.statuses, [...p.workflow.active], p.workflow.initial], [['idea', 'building', 'shipped'], ['building'], 'idea']);
+      eq(p.workflow.efforts.map((e) => e.points), [1, 10]);
+      ok(p.warnings.some((w) => w.includes('XL counts as 10')), p.warnings);
+      eq(p.labels.includes('ui'), true);
+      // the frontmatter wins: `motivation-importance: 3` over ### Importance
+      eq([p.value, p.confidence, p.reward], [3, 4, 'A calmer week']);
+      eq(p.milestones.filter((m) => m.listed).map((m) => [m.name, m.due, m.reward || '']), [['MVP', '2026-12-01', 'waitlist open'], ['Beta', '', '']]);
+      eq(p.epics.filter((e) => e.listed), [{ name: 'Billing', listed: true, notes: 'invoices' }]);
+      const a = p.tasks.find((x) => x.slug === 'a');
+      eq([a.title, a.tags, a.progress, a.blockedBy, Taski.tasks.statusKind(p.workflow, a.status)], ['Task A', ['bug'], { done: 1, total: 4 }, ['b'], 'active']);
+      eq(Taski.markdown.checklist(a.text).map((i) => i.state), ['open', 'doing', 'done', 'cancelled', 'question']);
+      // writes keep each field where the file has it
+      await Taski.tasks.setTaskField(s, a, 'tags', 'bug, ux');
+      const a2 = await Taski.tasks.loadTask(s, 'p/tasks/a.md');
+      ok(a2.text.includes('status: building\nlabels: bug, ux\n---'), a2.text);
+      await Taski.tasks.setTaskField(s, a2, 'blocked-by', 'b, c');
+      ok(s.files.get('p/tasks/a.md').includes('## Blocked by\n\n- b\n- c\n'), s.files.get('p/tasks/a.md'));
+      await Taski.projects.setProjectFields(s, p, { 'motivation-importance': '4', 'motivation-confidence': '2', 'task-labels': 'ui, ux' });
+      const readme = s.files.get('p/README.md');
+      ok(readme.includes('task-labels: ui, ux\nmotivation-importance: 4\n---'), readme);
+      ok(readme.includes('### Confidence\n\n2\n'), readme);
+      ok(!readme.includes(' log'), readme);
+      // older names and forms are not read: `value`, `tags`, `statuses`, `**name**` in a list
+      const s2 = memStorage({ 'q/README.md': '---\nvalue: 5\nstatuses: a, b, c\n---\n# Q\n\n## Milestones\n\n- **MVP**: soon\n', 'q/tasks/t.md': '---\ntags: old\n---\n# T\n' });
+      const q = await Taski.projects.loadProject(s2, 'q');
+      eq([q.value, q.workflow.statuses, q.milestones.map((m) => m.name), q.tasks[0].tags], [0, Taski.tasks.DEFAULT_WORKFLOW.statuses, ['**MVP**'], []]);
+      // a new task: no `type`, labels as `labels`; the README's `tasks` field gets the link when it keeps one
+      const s3 = memStorage({ 'r/README.md': '---\ntasks: ./tasks/old.md\n---\n# R\n', 'r/tasks/old.md': '# Old\n' });
+      const r = await Taski.projects.loadProject(s3, 'r');
+      const made = await Taski.tasks.createTask(s3, r, { title: 'New one', singleFile: true, tags: ['x'] });
+      ok(!made.text.includes('type:') && made.text.includes('labels: x\n'), made.text);
+      ok(s3.files.get('r/README.md').startsWith('---\ntasks: ./tasks/old.md, ./tasks/new-one.md\n---'), s3.files.get('r/README.md'));
+    });
+
     test('setProjectFields edits the README in one write', async () => {
-      const s = memStorage({ 'p/README.md': '---\ntype: project\nowner: me\n---\n# P\n', 'p/tasks/a.md': '# A\n' });
+      const s = memStorage({ 'p/README.md': '---\nowner: me\n---\n# P\n', 'p/tasks/a.md': '# A\n' });
       const project = await Taski.projects.loadProject(s, 'p');
-      await Taski.projects.setProjectFields(s, project, { statuses: 'a, b', labels: '', owner: 'me' });
-      eq(s.files.get('p/README.md'), '---\ntype: project\nowner: me\nstatuses: a, b\n---\n# P\n');
+      await Taski.projects.setProjectFields(s, project, { 'task-statuses-open': 'a, b', 'task-labels': '', owner: 'me' });
+      eq(s.files.get('p/README.md'), '---\nowner: me\ntask-statuses-open: a, b\n---\n# P\n');
     });
 
     test('listAttachments: linked first, then unlinked files in the folder', async () => {
@@ -836,7 +896,7 @@
     test('demo project with its own statuses', async () => {
       const ws = await loadWorkspace(httpStorage('../taski-demo/'));
       const dev = ws.projects.find((p) => p.path === 'taski-dev');
-      eq(dev.workflow.statuses, ['backlog', 'todo', 'doing', 'review', 'done', 'cancelled']);
+      eq(dev.workflow.statuses, ['todo', 'doing', 'review', 'done', 'cancelled']);
       eq([...dev.workflow.active], ['doing', 'review']);
       eq(dev.tasks[0].status, 'doing');
       eq(dev.files.length, 2);
@@ -902,7 +962,9 @@
     test('loads the sample workspace over HTTP using manifests only', async () => {
       const ws = await loadWorkspace(httpStorage('../taski-demo/'));
       eq(ws.warnings, []);
-      eq(ws.projects.map((p) => p.path).sort(), ['homelab', 'side-business', 'side-business-mobile', 'taski-dev', 'tiny-gpt']);
+      eq(ws.projects.map((p) => p.path).sort(), ['homelab', 'homelab/home-automation', 'side-business', 'side-business-mobile', 'taski-dev', 'tiny-gpt']);
+      eq(ws.projects.find((p) => p.path === 'side-business-mobile').parent, 'side-business');
+      eq(ws.projects.find((p) => p.path === 'homelab/home-automation').parent, 'homelab');
       const lab = ws.projects.find((p) => p.path === 'homelab');
       eq(lab.tasks.length, 5);
       eq(lab.tasks[0].title, 'Run a k3s cluster on the Pis');

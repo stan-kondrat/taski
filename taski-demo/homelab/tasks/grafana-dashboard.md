@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: low
 created: 2026-10-25
-tags: monitoring
+labels: monitoring
 ---
 
 # Grafana dashboard for power and temperature

@@ -1,5 +1,4 @@
 ---
-type: task
 status: cancelled
 priority: low
 created: 2026-10-06

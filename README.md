@@ -68,36 +68,43 @@ a reverse proxy with HTTPS and a password.
 agent can read and edit the same workspace. The agent gets the same limits as the browser
 (Markdown and text files only, nothing outside the root, atomic writes).
 
+Projects and tasks are named by path, like the files: a project by its folder path (`homelab`,
+`homelab/home-automation`; the workspace root is the empty path), a task by its project's path and its
+file or folder name (`homelab/k3s-cluster`). Fields use the names of the [spec](https://stan-kondrat.github.io/taski/specs/).
+
 | Tool | What it does |
 |------|--------------|
-| `list_projects` | The projects the agent may use, each named by its folder path (`homelab/home-automation`), with its `parent` when it is a sub-project. |
-| `get_project` | A project's statuses, labels, priorities (highest first), effort sizes with points, goal (`value`, `confidence`, `reward`), milestones (with their reward) and epics with progress (done of total, in tasks and in points), and its `parent` project and `sub_projects`. |
-| `list_tasks` | Tasks with status, priority, effort and points, dates (`created`, `started`, `finished`, `due`), milestone, epic, tags, checklist progress and relations (`blocked_by`, `blocks`, `related`, and `blocked` while a blocker is unfinished); filter by `status`, `milestone`, `epic`, `tag`, `open_only` or `blocked`. `open_only` with `blocked: false` gives the tasks ready to start. |
-| `create_task` | A new task file, linked under `## Tasks` in the project README, optionally with a milestone, epic, tags and relations. |
-| `update_task` | Change `status`, `priority`, `effort`, `due`, `started`, `finished`, `milestone`, `epic`, `tags`, `blocked_by`, `blocks` or `related`, touching only those lines. Relations must name existing tasks and cannot make a task block itself. |
-| `whats_next` | The [motivation engine](#goals-and-momentum)'s ranking across projects: the best tasks to do next, each with its score and reasons, each project's momentum in one line, and totals for the week. |
-| `review_project` | Where one project stands: momentum and why, counts, traction, pace, points per week, each milestone's forecast (points left, projected date, pace needed, fit, and for a late one the fix: the date the pace makes or the tasks to move out), every insight, large and stuck tasks, and the ready tasks ranked with reasons. |
-| `goal_review` | How one project, or every active one, stands against its goal: value, confidence, reward, the motivation factors and the weakest one (the lever), traction, streak, this week's wins, the next milestone, whether a goal check-in is due and why, and the goal log. |
-| `set_goal` | Change `value`, `confidence` or `reward` with a `note`, logged in the README's `## Goal log`; unchanged values or a note alone log a check-in. |
-| `plan_milestone` | Move a milestone's date (logged; a later date counts as a slip) and/or move tasks out of it. |
-| `split_task` | Add checklist steps to a task, after its last checklist item. |
+| `read_project` | A project as the spec describes it: title, status, task setup (`task_statuses_open`, `task_statuses_closed`, `task_priorities`, `task_efforts` with points, `task_labels`), milestones and epics with notes and progress (in tasks and points; its parents' too, with `inherited_from`), motivation, files, notes, its sub-projects as a tree and its tasks, each with its dates. Without a path: the workspace root, with every project. `include` keeps only the parts asked for (`setup`, `milestones`, `epics`, `motivation`, `files`, `notes`, `projects`, `tasks`, `review`). `review: true` adds the [motivation engine](#goals-and-momentum)'s review: health, pace, each milestone's forecast (and for a late one the fix: the date the pace makes or the tasks to move out), the motivation factors and the lever, insights, and the suggested next tasks with reasons; at the root, a line per project (health, motivation and its factors, on-track, traction, the next milestone's forecast), the week's totals and the suggested tasks across projects. |
+| `find_tasks` | Tasks across projects (one project and its sub-projects, or all) by kind, status, label, priority, milestone, epic, due before or after, created or finished since, and blocked; sorted by board, due date or finish date, with a limit. |
+| `read_task` | A task: its fields, relations from both tasks' files (`blocked` while a blocker is unfinished), files, the checklist with each item's index and state, its notes and revision. |
+| `create_project` | A project folder with its README, listed under `## Projects` of the nearest project above it (or the root). |
+| `update_project` | Change a project's fields, each where the file keeps it. `milestones_set`/`milestones_remove` and `epics_set`/`epics_remove` change single items and keep the rest; `milestones` and `epics` replace the list, with a warning when tasks still use a dropped name. `projects` sets its sub-projects and takes them off the lists of the projects that listed them before. |
+| `delete_project` | Move a project folder to `_trash/` and take it off the lists; refused while it has sub-projects. |
+| `create_task` | A new task file, linked under `## Tasks` in the project README. |
+| `update_task` | Change a task's fields, touching only those lines; `labels_add`/`labels_remove` change single labels, `notes` or `notes_append` its free text (the frontmatter, title and field sections stay), `checklist_set` and `checklist_add` set an item's state or add items. Relations must name existing tasks and cannot make a task block itself. |
+| `delete_task` | Move a task file or folder to `_trash/` and take out its link, and say which tasks still name it. |
 | `list_files` | Files and folders of a folder, or the whole tree with `recursive`. Each file has `size`, `updated_at` (UTC), `revision` and, with `hash`, `sha256`; `since` lists only files updated at or after a time. See [Catching up](#catching-up). |
 | `read_file`, `write_file`, `make_folder`, `move_file`, `delete_file` | Plain file access for everything else. |
 
+Deletes are soft: what an agent deletes goes to `_trash/<time>/<its old path>` at the workspace root, where you can
+move it back. Taski never lists `_trash` as a project.
+
 `create_task` and `update_task` check values against the project: a status must be one of its
-`statuses`, a priority one of its `priorities`, a milestone one of its `milestones`, an epic one of its `epics`, an effort one of its `efforts`, a date a real `YYYY-MM-DD`. A status change also sets `started` (the first time the task
+statuses, a priority one of its `task_priorities`, a milestone one of its `milestones`, an epic one of its `epics`, an effort one of its `task_efforts`, a date a real `YYYY-MM-DD`. A status change also sets `started` (the first time the task
 becomes active) and `finished` (when it is closed; removed when reopened), unless the call gives them. A refusal says
-what is allowed, so the agent can correct itself. `write_file` and `update_task` refuse to
-overwrite a file that changed since the agent read it (the `revision` from `read_file` or
-`list_tasks`). `update_task`, `set_goal`, `plan_milestone` and `split_task` take `dry_run: true` to check a change and
-show it without writing. The `today` argument of the insight tools computes as of another day. Every tool carries MCP annotations (read-only, destructive, idempotent) so
+what is allowed, so the agent can correct itself. `write_file`, `update_task` and `update_project` refuse to
+overwrite a file that changed since the agent read it (the `revision` from `read_file`, `read_task` or
+`read_project`). Every create, update and delete takes `dry_run: true` to check a change and
+show it without writing: `diffs` holds a unified diff for each file it would write, with the file's current
+revision. An error comes as text and as `{"error": {"code", "message", "allowed"}}`: the code is `invalid`,
+`unknown_value` (with the values that would be accepted in `allowed`), `not_found`, `conflict`,
+`stale_revision`, `forbidden` or `too_large`. The `today` argument of a review computes as of another day. Every tool carries MCP annotations (read-only, destructive, idempotent) so
 clients can skip approval prompts for the read-only ones, and results come as text and as
 structured content.
 
-Tools come in layers, so each agent can get only what its job needs: `records` (projects and tasks), `insight`
-(`whats_next`, `review_project`, `goal_review`; read-only), `actions` (`set_goal`, `plan_milestone`, `split_task`) and
-`files`. Start the server with `--tools insight,records` or connect to `/mcp?tools=insight`; without either, all
-layers are offered.
+Tools come in layers, so each agent can get only what its job needs: `read` (`read_project`, `find_tasks`, `read_task`), `write`
+(the creates, updates and deletes) and `files`. Start the server with `--tools read` or connect to `/mcp?tools=read,files`;
+without either, all layers are offered.
 
 ```bash
 # stdio: the agent starts the server itself
@@ -112,6 +119,11 @@ Limit an agent to some projects (their folder paths, such as `website` or `homel
 ```bash
 python3 server.py --mcp --root ~/Documents/taski --project website --project app
 ```
+
+`--root` can also be any project's folder: `--root ~/Documents/taski/homelab` makes Homelab the root, with its
+own tasks (named by their name alone, `k3s-cluster`) and its sub-projects (`home-automation`). Nothing above or
+beside it is reachable, so milestones and epics of its parents and relations to their tasks are left out. To keep
+those, use `--root ~/Documents/taski --project homelab` instead.
 
 With HTTP, `--project` limits `/mcp` and the browser app served by the same process, and
 `/mcp/website` narrows one connection to a single project and its sub-projects (a nested one:
@@ -186,36 +198,24 @@ status changes) and shows, without any AI or server:
   blockers decide; a small win is lifted only when a project has stalled. The **Suggested** sort uses the same order.
 - **Health** of each project (moving, slowing, stagnating, overdue milestone, possibly abandoned), a bar per
   week of finished tasks, and up to three **insights**, each with one thing to try.
-- **Milestones as quests**: what is left in tasks and in effort points, what reaching it unlocks (the
+- **Milestones as quests**: what is left in tasks and in effort points, its notes (the
   `## Milestones` list in the project README), and a burn-up chart of points done against the line needed
   to make its date, with where the current pace lands. A late milestone comes with its fix: the date the pace
   makes, or the tasks to move out (lowest priority first).
-- **Goal**: motivation after Temporal Motivation Theory, M = (E × V) / (1 + Γ × D): expectancy (confidence, checked
-  against the pace), value (and a written reward), delay (days until the next milestone lands) and Γ, which grows when
+- **Motivation**: after Temporal Motivation Theory, M = (E × V) / (1 + Γ × D): expectancy (confidence, checked
+  against the pace, which the panel also shows as its own 1 to 5 next to yours), value (the importance, and a written reward), delay (days until the next milestone lands) and Γ, which grows when
   many tasks are in progress. The weakest factor is the **lever**, with what pulling it means. Also **traction**
   (points this 14 days against the 14 before) and the streak of weeks with work done.
-- **Goal check-ins**: when a date keeps slipping, scope grows faster than it gets done, traction drops, a milestone
-  runs late, or the goal has not been looked at for 30 days, the Goal panel asks for a check-in (not again for 7 days
-  after one). Each change of value,
-  confidence, reward or a milestone date, and each check-in, is a dated line in the README's `## Goal log`:
 
-  ```markdown
-  ## Goal log
-
-  - 2026-11-20 MVP due: 2026-11-30 → 2026-12-14 — waiting on Stripe approval
-  - 2026-12-05 confidence: 3 → 2 — payment provider unclear
-  - 2026-12-12 check-in — confirmed value 4; first signups came in
-  ```
-
-Set a project's **value**, **confidence** and **reward** under Settings › Goal, and give tasks an **effort**
+Set a project's **importance**, **confidence** and **reward** under Settings › Motivation, and give tasks an **effort**
 (like story points; each project picks its sizes). Everything is optional: with none of it, Taski still
 works from the dates alone. The rules and weights are in `taski_src/motivation.js`. The task score is goal first:
 priority, due date, the next milestone (its pull grows from 10 to 30 as it nears the finish), tasks it unblocks and
-small nudges, multiplied by 0.7 + 0.1 × the project's value.
+small nudges, multiplied by 0.7 + 0.1 × the project's importance.
 
-AI agents get the same results from the MCP tools `whats_next`, `review_project` and `goal_review`, and make changes
-with `set_goal`, `plan_milestone`, `split_task` and `update_task`. An agent explains the numbers and acts on an insight
-(splits a large task, asks for a check-in) instead of computing its own. `server.py` holds a Python twin of the engine;
+AI agents get the same results from the MCP tool `read_project` with `review: true`, and make changes with
+`update_project` and `update_task`. An agent explains the numbers and acts on an insight
+(splits a large task, asks whether the confidence still holds) instead of computing its own. `server.py` holds a Python twin of the engine;
 keep the two in step (the same rules, weights and wording).
 
 ## URL parameters
@@ -306,12 +306,15 @@ your tasks could be collected.
 
 ## File format
 
+The full format, field by field, is on the [Specs page](https://stan-kondrat.github.io/taski/specs/),
+rendered from the JSON Schema in [schema/taski.schema.json](./schema/taski.schema.json).
+
 ```
 taski/
-├── README.md                 type: workspace — "## Projects" links every project
+├── README.md                 the workspace (a project too) — "## Projects" lists every project
 ├── AGENTS.md                 format rules for AI agents
 └── homelab/
-    ├── README.md             type: project — "## Tasks" links every task
+    ├── README.md             a project — "## Tasks" links every task
     └── tasks/
         ├── k3s-cluster/
         │   ├── README.md     a task with related files
@@ -321,34 +324,38 @@ taski/
 
 ```markdown
 ---
-type: task
 status: doing
 priority: high
 due: 2026-11-09
-tags: kubernetes, raspberry-pi
+labels: kubernetes, raspberry-pi
 ---
 
 # Run a k3s cluster on the Pis
 
 - [x] Join pi-2 and pi-3 as agents
-- [ ] Install Longhorn and test a volume failover
+- [/] Install Longhorn and test a volume failover
+- [ ] Back up etcd every night
 
 ## Files
 
 - [Install log](./install-log.md)
 ```
 
-- Frontmatter is a strict subset of YAML: one `key: value` per line, no nesting.
+- Frontmatter is a strict subset of YAML: one `key: value` per line, no nesting. Every field is optional.
 - `status`: `todo`, `doing`, `blocked`, `done`, `cancelled`, unless the project sets its own
-  (below). `priority`: one of the project's priorities (below), or none. Dates: `YYYY-MM-DD`. `tags`: the task's labels.
-  `milestone`: one of the project's milestones (below). `epic`: one of the project's epics (below).
+  (below). `priority`: one of the project's priorities (below), or none. Dates: `YYYY-MM-DD`. `labels`: the
+  task's labels. `milestone`: one of the project's milestones (below). `epic`: one of
+  the project's epics (below). These and the dates live in the frontmatter.
 - `blocked-by`, `blocks`, `related`: relations to other tasks, comma-separated, as in Linear. A
   name is a task's file or folder name (`fix-login`), or `project/name` for another project's
   task, with the project's folder path (`homelab/home-automation/zigbee-bridge`). Write a relation on either task and Taski shows it on both: `blocks: B` on A means the
   same as `blocked-by: A` on B. A task shows as blocked until its blockers are in a closed
-  status. A task cannot block itself, directly or through other tasks.
-- The first `# Heading` is the title. Unknown fields and all other text are kept as they are.
-- `## Files` in a task or project README links its documents: relative paths or URLs.
+  status. A task cannot block itself, directly or through other tasks. A relation may instead be a
+  `## Blocked by`, `## Blocks` or `## Related` list, one task per item; the frontmatter wins when both are there.
+- `title:` or else the first `# Heading` is the title. Unknown fields and all other text are kept as they are.
+- Checklist items: `- [ ]` open, `- [/]` doing, `- [x]` done, `- [-]` cancelled (left out of progress),
+  `- [?]` question.
+- `## Files` (or a `files:` field) in a task or project README links its documents: relative paths or URLs.
   Taski lists them with previews, next to unlinked files it finds in the same folder.
 
 ### Project statuses, labels, priorities, milestones, epics and sub-projects
@@ -358,31 +365,38 @@ Each project can have its own workflow, set in its README frontmatter (or under
 
 ```markdown
 ---
-type: project
 status: active
-statuses: backlog, todo, doing, review, done, cancelled
-active-statuses: doing, review
-closed-statuses: done, cancelled
-labels: bug, idea, research
-priorities: urgent, high, medium, low
+task-statuses-open: todo, doing, review
+task-statuses-closed: done, cancelled
+task-labels: bug, idea, research
+task-priorities: urgent, high, medium, low
+task-efforts: XS=1, S=2, M=3, L=5, XL=8
 milestones: MVP (2026-12-01), Beta, 1.0
 epics: Auth, Billing, Onboarding
-parent: other-project
+motivation-importance: 4
+motivation-confidence: 3
+motivation-reward: 20 paying users, about $180 a month
 ---
 ```
 
-- `statuses` is the order of the board columns and of the list.
-- `active-statuses` are "in progress": shown first and under **Focus** (default `doing`).
-- `closed-statuses` are finished: hidden from open tasks (default `done` and `cancelled`,
-  or the last status).
-- `labels` are suggested when labelling tasks; labels tasks already use are added.
-- `priorities` are the project's priorities, highest first; the position is the rank (default
+- `task-statuses-open` are the statuses of unfinished tasks, in the order of the board columns and
+  of the list (default `todo, doing, blocked`). New tasks start in the first; the ones after it are
+  "in progress": shown first and under **Focus**. A status that waits on something (`blocked`, `waiting`,
+  `on hold`) is never suggested as a next task nor counted as being worked on.
+- `task-statuses-closed` are finished: hidden from open tasks (default `done` and `cancelled`).
+- `task-labels` are suggested when labelling tasks; labels tasks already use are added.
+- `task-efforts` are the effort sizes, smallest first, each with its points: whole numbers from 1 to 10.
+- `motivation-importance`, `motivation-confidence` (1 to 5) and `motivation-reward` (one line) are the
+  project's goal; they may instead be `### Importance`, `### Confidence` and `### Reward` under
+  `## Motivation`.
+- `task-priorities` are the project's priorities, highest first; the position is the rank (default
   `high, normal, low`). A task may also have none, which ranks last, and the priority picker
   numbers them like Linear's (0 none, 1 highest). Sort and filter by priority on the project
   page; **Settings** edits the list and offers an `urgent, high, medium, low` preset. A priority
   tasks hold but the list lacks is kept and offered under **Settings** to move.
 - `milestones` are the project's milestones in order, each with an optional date in
-  brackets. A task joins one with `milestone: MVP`. The project page shows each milestone's
+  brackets, or a `## Milestones` list (`- MVP (2026-12-01): notes`); the notes after the colon count
+  either way, and so do an epic's under `## Epics`. A task joins one with `milestone: MVP`. The project page shows each milestone's
   progress and filters by it; while a project is open, the left sidebar lists its milestones (own and
   inherited) as blocks with a progress bar in a **Milestones** section below the whole project list (the open
   project's own, a sub-project's when that is the one open), as the filter; every sidebar line shows three numbers, backlog / todo / in-progress
@@ -394,12 +408,12 @@ parent: other-project
   each, and an epic can span several milestones. While a project is open, the left sidebar lists its
   epics (own and inherited) as blocks with a progress bar, between the project list and the
   milestones, as the filter; the task page, list and board show an epic as a chip.
-- **Sub-projects** are listed in the parent's README under `## Sub-projects` (or `## Projects`),
+- **Sub-projects** are listed in the parent's README under `## Projects` (or in a `projects:` field),
   one list item each, with a link relative to the README (`- [Home automation](./home-automation/)`,
   `- [Mobile](../side-business-mobile/)`) or from the workspace root (`/homelab/home-automation/`).
   The folder can be anywhere; a folder inside a project is not a sub-project unless it is listed.
-  A project is named by its folder path (`homelab/home-automation`). `parent: <folder path>` in the
-  sub-project's own README also works and wins over the lists.
+  A project is named by its folder path (`homelab/home-automation`). Each project should be listed
+  by one project only; if two list it, it goes under the first of them, by folder.
   A sub-project is a full project: its own statuses, labels, priorities, milestones and epics,
   and its own tasks. It is listed under its parent in the sidebar, as a card with progress on the
   parent's project page, and with a `↳ parent` tag on the overview. Its address names the parents:
@@ -409,15 +423,15 @@ parent: other-project
   inside its parent's adds only the rest of its path (`#/p/homelab/home-automation`). Everything to add or change
   sub-projects is in the project's **Settings** tab: the **Parent project** picker, and a
   **Sub-projects** block to add a new one, attach an existing project or detach one; they edit the
-  parents' `## Sub-projects` lists (and `parent`, where a README has it). A missing parent, or one that would make a cycle, is
-  ignored and the project stays at the top level.
+  parents' `## Projects` lists. A list that would make a cycle is ignored and the project stays at
+  the top level.
 - A sub-project can use its parents' milestones and epics as well as its own: a task there may
   say `milestone: M1` when the parent lists `M1` (the nearest list wins, and the pickers and
   `update_task` accept both). The parent's progress for `M1` counts its own tasks plus the
   sub-projects' tasks that use it, each by its own project's statuses; the parent's project page
   also lists those tasks (see **Scope** below).
-  `get_project` marks inherited names with `inherited_from` and counts the sub-projects' share as
-  `from_sub_projects`; `list_tasks` takes `include_sub_projects`.
+  `read_project` marks inherited names with `inherited_from` and counts the sub-projects' share as
+  `from_sub_projects`.
 - **Scope.** The page of a project with sub-projects lists its own tasks and its sub-projects' (each
   with its project's name), or only its own. The project's own row in the sidebar opens the first
   (the default, with the numbers of all of them); the row that starts its sub-project list, **Only
@@ -427,10 +441,14 @@ parent: other-project
 - `status: archived` (the **Archive** button on the project page) folds a project away under
   **Archived** in the sidebar and the overview and leaves its tasks out of Focus. Its files stay
   as they are; **Unarchive** makes it active again.
-- New tasks get the first status that is neither active nor closed.
+- New tasks start in the first open status.
 - Plain web hosting can't list folders, so `## Projects` and `## Tasks` links are how
   projects and tasks are found there. Taski adds these links when it creates something.
-  Drive, local folders and `server.py` also find unlinked tasks inside `tasks/`.
+  Drive, local folders and `server.py` also find unlinked tasks inside `tasks/`, and take a top-level
+  folder the root does not list as a project when it has a `tasks/` folder.
+- **The root is a project too** when it has tasks of its own (a `tasks/` folder, or a README that lists
+  tasks): then it is the top-level projects' parent, and they can use its milestones and epics. So the
+  workspace can be any project's folder.
 
 The full rules for agents are in [taski-demo/AGENTS.md](./taski-demo/AGENTS.md).
 

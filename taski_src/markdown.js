@@ -217,6 +217,110 @@ function removeSectionItems(text, heading, drop) {
 }
 
 /**
+ * Replace the top-level list items of a `## heading` section with `items` (each written `- item`),
+ * where the first item was; other lines of the section stay. With no items left and nothing else in
+ * the section, the section goes. A section that does not exist is created at the end (unless `items` is empty).
+ * @param {string} text
+ * @param {string} heading
+ * @param {string[]} items
+ */
+function setSectionItems(text, heading, items) {
+  const eol = eolOf(text);
+  const lines = splitLines(text);
+  const written = items.map((i) => `- ${i}`);
+  const range = sectionRange(lines, heading);
+  if (!range) {
+    if (!items.length) return text;
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    lines.push('', `## ${heading}`, '', ...written, '');
+    return lines.join(eol);
+  }
+  const [start, stop] = range;
+  const isItem = (/** @type {string} */ l) => /^[-*+]\s+/.test(l);
+  const inside = lines.slice(start, stop);
+  const kept = inside.filter((l) => !isItem(l));
+  if (!items.length && kept.every((l) => l.trim() === '')) {
+    lines.splice(start - 1, stop - start + 1);
+    return lines.join(eol);
+  }
+  const first = inside.findIndex(isItem);
+  /** @type {string[]} */
+  let body;
+  if (first >= 0) {
+    body = [...kept.slice(0, first), ...written, ...kept.slice(first)];
+  } else {
+    let at = kept.length;
+    while (at > 0 && kept[at - 1].trim() === '') at--;
+    body = [...kept.slice(0, at), '', ...written, ...kept.slice(at)];
+  }
+  const after = body.indexOf(written[written.length - 1]) + 1;
+  if (written.length && after < body.length && body[after].trim() !== '') body.splice(after, 0, '');
+  if (written.length && after >= body.length && stop < lines.length) body.push('');
+  lines.splice(start, stop - start, ...body);
+  return lines.join(eol);
+}
+
+/**
+ * Range of a `### sub` heading inside a `## heading` section: [first content line, end exclusive), or null.
+ * @param {string[]} lines
+ * @param {string} heading
+ * @param {string} sub
+ */
+function subsectionRange(lines, heading, sub) {
+  const range = sectionRange(lines, heading);
+  if (!range) return null;
+  const want = sub.trim().toLowerCase();
+  let start = -1;
+  for (let i = range[0]; i < range[1]; i++) {
+    const m = /^(#{1,6})\s+(.+?)\s*$/.exec(lines[i]);
+    if (!m) continue;
+    if (start >= 0) return [start, i];
+    if (m[1].length === 3 && m[2].toLowerCase() === want) start = i + 1;
+  }
+  return start >= 0 ? [start, range[1]] : null;
+}
+
+/**
+ * The value under `### sub` in a `## heading` section: its first non-empty line, or undefined.
+ * @param {string} text
+ * @param {string} heading
+ * @param {string} sub
+ */
+function subsectionValue(text, heading, sub) {
+  const lines = splitLines(text);
+  const range = subsectionRange(lines, heading, sub);
+  if (!range) return undefined;
+  for (let i = range[0]; i < range[1]; i++) if (lines[i].trim()) return lines[i].trim();
+  return undefined;
+}
+
+/**
+ * Set the value under `### sub` in a `## heading` section (its first non-empty line), or with `null`
+ * remove the subsection. Returns null when there is no such subsection, so the caller can write elsewhere.
+ * @param {string} text
+ * @param {string} heading
+ * @param {string} sub
+ * @param {string | null} value
+ */
+function setSubsectionValue(text, heading, sub, value) {
+  const lines = splitLines(text);
+  const range = subsectionRange(lines, heading, sub);
+  if (!range) return null;
+  if (value === null) {
+    lines.splice(range[0] - 1, range[1] - range[0] + 1);
+    return lines.join(eolOf(text));
+  }
+  for (let i = range[0]; i < range[1]; i++) {
+    if (lines[i].trim()) {
+      lines[i] = value;
+      return lines.join(eolOf(text));
+    }
+  }
+  lines.splice(range[0], 0, '', value);
+  return lines.join(eolOf(text));
+}
+
+/**
  * Text without a `## heading` section, for display only. Sections holding
  * checkboxes are kept so checkbox numbering still matches `setCheckbox`.
  * @param {string} text
@@ -232,12 +336,21 @@ function withoutSection(text, heading) {
   return lines.join(eolOf(text));
 }
 
-const CHECKBOX_RE = /^(\s*[-*+]\s+\[)([ xX])(\]\s)/;
+const CHECKBOX_RE = /^(\s*[-*+]\s+\[)([ xX/?-])(\]\s)/;
+
+/** The state of each checklist mark, and the mark each state is written with. */
+const CHECK_STATES = { ' ': 'open', '/': 'doing', x: 'done', X: 'done', '-': 'cancelled', '?': 'question' };
+const CHECK_MARKS = { open: ' ', doing: '/', done: 'x', cancelled: '-', question: '?' };
+
+/**
+ * @typedef {'open' | 'doing' | 'done' | 'cancelled' | 'question'} CheckState
+ */
 
 /**
  * @typedef {Object} ChecklistItem
  * @property {number} index
- * @property {boolean} done
+ * @property {CheckState} state  `- [ ]` open, `- [/]` doing, `- [x]` done, `- [-]` cancelled, `- [?]` question.
+ * @property {boolean} done      state is `done`.
  * @property {string} text
  */
 
@@ -251,24 +364,37 @@ function checklist(text) {
   const items = [];
   for (const i of proseLineIndexes(lines)) {
     const m = CHECKBOX_RE.exec(lines[i]);
-    if (m) items.push({ index: items.length, done: m[2] !== ' ', text: lines[i].slice(m[0].length) });
+    if (m) {
+      const state = /** @type {CheckState} */ (CHECK_STATES[/** @type {keyof typeof CHECK_STATES} */ (m[2])]);
+      items.push({ index: items.length, state, done: state === 'done', text: lines[i].slice(m[0].length) });
+    }
   }
   return items;
 }
 
 /**
- * Set the n-th checkbox (same order as `checklist`) to done or not done.
+ * Checklist progress: done items of the ones that count. Cancelled items do not count.
+ * @param {ChecklistItem[]} items
+ */
+function checklistProgress(items) {
+  const counted = items.filter((i) => i.state !== 'cancelled');
+  return { done: counted.filter((i) => i.done).length, total: counted.length };
+}
+
+/**
+ * Set the n-th checkbox (same order as `checklist`): `true` done, `false` open, or a state.
  * @param {string} text
  * @param {number} n
- * @param {boolean} done
+ * @param {boolean | CheckState} done
  */
 function setCheckbox(text, n, done) {
+  const mark = typeof done === 'string' ? CHECK_MARKS[done] ?? ' ' : done ? 'x' : ' ';
   const lines = splitLines(text);
   let count = 0;
   for (const i of proseLineIndexes(lines)) {
     if (!CHECKBOX_RE.test(lines[i])) continue;
     if (count++ === n) {
-      lines[i] = lines[i].replace(CHECKBOX_RE, `$1${done ? 'x' : ' '}$3`);
+      lines[i] = lines[i].replace(CHECKBOX_RE, `$1${mark}$3`);
       return lines.join(eolOf(text));
     }
   }
@@ -370,10 +496,11 @@ function renderMarkdown(body, opts = {}) {
         listStack.push(tag);
         html.push(`<${tag}>`);
       }
-      const check = /^\[([ xX])\]\s+(.*)$/.exec(item[3]);
+      const check = /^\[([ xX/?-])\]\s+(.*)$/.exec(item[3]);
       if (check && tag === 'ul') {
-        const done = check[1] !== ' ';
-        html.push(`<li class="check"><label><input type="checkbox" data-check="${checkN++}"${done ? ' checked' : ''}> <span>${renderInline(check[2], opts)}</span></label></li>`);
+        const state = CHECK_STATES[/** @type {keyof typeof CHECK_STATES} */ (check[1])];
+        const badge = state === 'doing' || state === 'question' ? ` <span class="check-state">${state}</span>` : '';
+        html.push(`<li class="check ${state}"><label><input type="checkbox" data-check="${checkN++}"${state === 'done' ? ' checked' : ''}> <span>${renderInline(check[2], opts)}</span>${badge}</label></li>`);
       } else {
         html.push(`<li>${renderInline(item[3], opts)}</li>`);
       }
@@ -437,5 +564,8 @@ function slugify(title) {
     .slice(0, 60) || 'untitled';
 }
 
-Taski.markdown = { parseFrontmatter, setField, getTitle, sectionLinks, sectionItems, appendToSection, removeSectionItems, withoutSection, checklist, setCheckbox, escapeHtml, renderMarkdown, slugify };
+Taski.markdown = {
+  parseFrontmatter, setField, getTitle, sectionLinks, sectionItems, appendToSection, removeSectionItems, setSectionItems, subsectionValue, setSubsectionValue,
+  withoutSection, checklist, checklistProgress, setCheckbox, CHECK_STATES, CHECK_MARKS, escapeHtml, renderMarkdown, slugify,
+};
 })(window.Taski = window.Taski || {});

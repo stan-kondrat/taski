@@ -1,10 +1,9 @@
 ---
-type: task
 status: todo
 priority: high
 due: 2026-11-21
 created: 2026-10-12
-tags: pytorch, training
+labels: pytorch, training
 effort: L
 ---
 

@@ -26,22 +26,24 @@ MCP (Model Context Protocol) for AI agents, over the same workspace:
 `--allow-host HOST` (repeatable) accepts that Host name on /mcp when the server is
 reached by a LAN IP or DNS name (the default accepts only loopback names).
 `--project NAME` (repeatable) limits MCP and the browser API to those project
-folders; root files stay readable. Tools, in layers (`--tools` or `/mcp?tools=` picks some):
-    records  list_projects, get_project, list_tasks, create_task, update_task
-    insight  whats_next, review_project, goal_review (the motivation engine, read-only)
-    actions  set_goal, plan_milestone, split_task (each takes dry_run)
+folders; root files stay readable. Projects and tasks are named by path: a project by its folder path
+(`homelab/home-automation`, "" for the workspace root), a task by its project's path and its name
+(`homelab/k3s-cluster`). Tools, in layers (`--tools` or `/mcp?tools=` picks some):
+    read     read_project (review=true adds the motivation engine), find_tasks, read_task
+    write    create_project, update_project, delete_project, create_task, update_task, delete_task
+             (each takes dry_run)
     files    list_files, read_file, write_file, make_folder, move_file, delete_file
 
 MCP Events (protocol 2026-07-28): events/list, events/subscribe, events/unsubscribe.
-Events: task.created, task.updated. They are sent when create_task or update_task changes a task, and also
-when a task file is saved through write_file or the browser app (then `via` says which, and `changed` lists
-what differs). Edits made directly on disk are not seen. Two ways to receive them:
+Events: task.created, task.updated, task.deleted. They are sent when create_task, update_task or delete_task
+changes a task, and also when a task file is saved through write_file or the browser app (then `via` says which,
+and `changed` lists what differs). Edits made directly on disk are not seen. Two ways to receive them:
 - Webhooks: a subscription is verified with a url_verification challenge, then each event
   is POSTed to its webhook signed with Standard Webhooks headers (webhook-id,
   webhook-timestamp, webhook-signature), retried with backoff. Webhook URLs must be public
   https unless the server is started with `--allow-private-webhooks`.
 - Server-sent events: GET /mcp (or /mcp/PROJECT) with `Accept: text/event-stream` and
-  optional filters in the query (event, project, status, priority, tag) streams each event
+  optional filters in the query (event, project, status, priority, label) streams each event
   as a JSON-RPC notification `notifications/events/event`, with `: ping` comments to keep
   the connection alive. Each SSE message has an `id`; reconnect with `Last-Event-ID` to get
   the recent events you missed.
@@ -57,6 +59,7 @@ import argparse
 import base64
 import collections
 import datetime
+import difflib
 import email.utils
 import hashlib
 import hmac
@@ -67,6 +70,7 @@ import os
 import queue
 import random
 import re
+import posixpath
 import secrets
 import socket
 import sys
@@ -85,11 +89,20 @@ WRITABLE_EXTENSIONS = (".md", ".markdown", ".txt")
 MAX_BODY = 5 * 1024 * 1024
 
 
+# Error codes MCP tools return with an error, so an agent can retry without reading the text.
+ERROR_CODES = {HTTPStatus.BAD_REQUEST: "invalid", HTTPStatus.NOT_FOUND: "not_found", HTTPStatus.CONFLICT: "conflict",
+               HTTPStatus.PRECONDITION_FAILED: "stale_revision", HTTPStatus.FORBIDDEN: "forbidden",
+               HTTPStatus.REQUEST_ENTITY_TOO_LARGE: "too_large"}
+
+
 class ApiError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, code=None, allowed=None):
+        """`code` defaults by status (ERROR_CODES); `allowed` lists the values that would have been accepted."""
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code or ERROR_CODES.get(status, "error")
+        self.allowed = allowed
 
 
 def revision(path):
@@ -185,7 +198,7 @@ class Workspace:
         return Workspace(self.root, [project] + self.sub_projects(project, known))
 
     def sub_projects(self, project, parents=None):
-        """The allowed projects below `project` (listed in its README or naming it in `parent`), at any depth, nearest first."""
+        """The allowed projects below `project` (listed in its README), at any depth, nearest first."""
         parents = Workspace(self.root).project_parents() if parents is None else parents
         found, queue = [], [project]
         while queue:
@@ -223,9 +236,10 @@ class Workspace:
     def project_parents(self):
         """Every project this workspace may see, with its parent: {path: parent or ""}, sorted by path.
 
-        Projects are the top-level folders, the folders the root README links under `## Projects`, and, at any
-        depth and in any folder, the ones a project README lists under `## Sub-projects` (or `## Projects`).
-        The parent is the README's `parent:`, else the project that lists it. The Python twin of loadWorkspace."""
+        Projects are the folders the root README lists (its `projects` field or `## Projects`), top-level folders
+        with a tasks/ folder,
+        and, at any depth and in any folder, the ones a project README lists the same way.
+        The parent is the first project that lists it, by folder. The Python twin of loadWorkspace."""
         fields, texts, listers, queue = {}, {}, {}, []
 
         def add(path, lister=None):
@@ -240,32 +254,32 @@ class Workspace:
             listers[path] = [lister] if lister else []
             queue.append(path)
 
-        for href in section_links(self.readme_text(""), "Projects"):
+        root_text = self.readme_text("")
+        for href in list_hrefs(frontmatter(root_text)[0], root_text, "projects", "Projects"):
             add(linked_folder("", href) or "")
         try:
             names = sorted(os.listdir(self.root))
         except OSError:
             names = []
         for name in names:
-            if not name.startswith("."):
+            # Like the app: a top-level folder the root does not list is a project when it has a tasks/ folder.
+            # `_trash` and other `_` or `.` folders, and the root's own tasks/, never are.
+            if not name.startswith((".", "_")) and name != "tasks" and os.path.isdir(os.path.join(self.root, name, "tasks")):
                 add(name)
         for name in self.projects or ():
             add(name)
         while queue:
             path = queue.pop(0)
-            for heading in SUB_PROJECT_HEADINGS:
-                for href in sub_project_links(texts[path], heading):
-                    target = linked_folder(path, href)
-                    if target and target != path and "tasks" not in target.split("/"):
-                        add(target, path)
+            if "projects" in fields[path]:
+                hrefs = split_list(fields[path]["projects"])
+            else:
+                hrefs = sub_project_links(texts[path], "Projects")
+            for href in hrefs:
+                target = linked_folder(path, href)
+                if target and target != path and "tasks" not in target.split("/"):
+                    add(target, path)
         parents = {}
         for path in fields:
-            parent = (fields[path].get("parent") or "").strip().strip("/")
-            if parent:
-                parents[path] = parent
-        for path in fields:
-            if path in parents:
-                continue
             for lister in sorted(listers[path]):
                 up, seen = lister, {path}
                 while up and up not in seen:  # a lister below this project would make a cycle
@@ -275,6 +289,14 @@ class Workspace:
                     parents[path] = lister
                     break
         return {path: parents.get(path, "") for path in sorted(fields) if self.allows(path)}
+
+    def root_is_project(self):
+        """Whether the root folder is a project too, with tasks of its own: it has a tasks/ folder or its README lists
+        tasks. Then `--root` can be any project's folder (rootIsProject in projects.js)."""
+        if os.path.isdir(os.path.join(self.root, "tasks")):
+            return True
+        text = self.readme_text("")
+        return bool(list_hrefs(frontmatter(text)[0], text, "tasks", "Tasks"))
 
     def resolve(self, rel):
         """Map a workspace path to a real path inside the root, or raise."""
@@ -446,6 +468,37 @@ class Workspace:
             raise FileNotFoundError(full)
         self.check_precondition(full, if_match)
         os.unlink(full)
+
+    def trash(self, rel, stamp):
+        """Soft delete: move a file or folder to `_trash/<stamp>/<its path>` at the workspace root, where it can be
+        moved back. The same checks as a delete apply to what goes; `_trash` itself is the server's, so a client
+        limited to some projects can still put things there. Returns the new path."""
+        full, rel = self.resolve(rel)
+        if full == self.root or rel == TRASH or rel.startswith(TRASH + "/"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "cannot move %s to the trash" % (rel or "the workspace root"))
+        if os.path.islink(os.path.join(self.root, *rel.split("/"))):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "not a file or folder that can be deleted: %s" % rel)
+        if os.path.isfile(full):
+            self.writable(full)
+        elif os.path.isdir(full):
+            self.require_project(full)
+        else:
+            raise FileNotFoundError(full)
+        target, n = "%s/%s/%s" % (TRASH, stamp, rel), 2
+        while os.path.lexists(os.path.join(self.root, *target.split("/"))):  # the same path deleted twice in a second
+            target, n = "%s/%s-%d/%s" % (TRASH, stamp, n, rel), n + 1
+        dest = os.path.join(self.root, *target.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.rename(full, dest)
+        return target
+
+
+TRASH = "_trash"  # soft-deleted files and folders, by time and their old path (Workspace.trash)
+
+
+def trash_stamp():
+    """The folder for one delete inside `_trash`: the time, to the second (UTC)."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
 
 
 def atomic_write(full, data):
@@ -734,33 +787,51 @@ MCP_VERSIONS = ("2026-07-28", "2025-06-18", "2025-03-26", "2024-11-05")
 # reject a version they do not support, and most still stop at 2025-06-18.
 MCP_FALLBACK_VERSION = "2025-06-18"
 MCP_INSTRUCTIONS = (
-    "Taski workspace of Markdown files: projects (a project may be a sub-project of another) with "
-    "tasks, milestones (when) and epics (what). Start with "
-    "list_projects, then get_project (statuses, labels, priorities, milestones and epics with progress, "
-    "sub-projects) and "
-    "list_tasks. Use create_task and update_task for tasks: they check values against the "
-    "project's own statuses, priorities, milestones and epics (and its parent projects') and change only the lines they must. Use "
-    "read_file and write_file for everything else, after reading AGENTS.md at the workspace "
-    "root (and in the project) for the file format. read_file returns a revision; pass it to "
-    "write_file or delete_file so a change made meanwhile is never overwritten. Omit "
-    "revision in write_file to create a new file.")
+    "Taski workspace of Markdown files: projects (a project may have sub-projects) with tasks, milestones (when) and "
+    "epics (what); the format is AGENTS.md at the workspace root. Projects and tasks are named by path: a project by "
+    "its folder path (`homelab`, `homelab/home-automation`; the workspace root is the empty path), a task by its "
+    "project's path and its name (`homelab/k3s-cluster`). Start with read_project without a path: the workspace and "
+    "every project; with review=true also the week's numbers and the suggested next tasks. read_project with a path "
+    "gives a project's task setup, milestones, epics, motivation and tasks (review=true: the motivation engine's "
+    "review), find_tasks tasks across projects by filters, read_task a task with its checklist and notes. create_, "
+    "update_ and delete_ project and task change "
+    "them: values are checked against the project and only the lines that change are written; each takes dry_run, "
+    "which shows a diff per file. Errors carry a code (structuredContent.error.code) and, for a wrong value, the "
+    "allowed ones. "
+    "Use the file tools for anything else (a project's notes, attachments, AGENTS.md): read_file returns a revision; pass it to "
+    "write_file or delete_file so a change made meanwhile is never overwritten. Omit revision in write_file to "
+    "create a new file.")
 
-TASK_FIELDS = ("status", "priority", "effort", "due", "started", "finished", "milestone", "epic", "tags")
-DATE_FIELDS = ("due", "started", "finished")
+# Task fields update_task checks against the project and writes to the frontmatter, in the order it writes them.
+TASK_FIELDS = ("status", "priority", "effort", "labels", "milestone", "epic", "due", "created", "started", "finished")
+DATE_FIELDS = ("due", "created", "started", "finished")
+PROJECT_STATUSES = ("active", "paused", "archived")
 # Effort sizes of a project that lists none, like story points: name=points, smallest first.
 DEFAULT_EFFORTS = "S=1, M=3, L=5"
 # Relations between tasks, like Linear's: tool argument -> frontmatter key. Either task may record one.
 RELATIONS = {"blocked_by": "blocked-by", "blocks": "blocks", "related": "related"}
 RELATION_INVERSE = {"blocked_by": "blocks", "blocks": "blocked_by", "related": "related"}
-# Highest first: a project may list its own in `priorities:`. No priority (empty) is always allowed and ranks last.
+# Highest first: a project may list its own in `task-priorities:`. No priority (empty) is always allowed and ranks last.
 DEFAULT_PRIORITIES = ("high", "normal", "low")
-DEFAULT_STATUSES = ("todo", "doing", "blocked", "done", "cancelled")
+OPEN_STATUSES = ("todo", "doing", "blocked")  # open statuses of a project that lists none; new tasks start in the first
+CLOSED_STATUSES = ("done", "cancelled")
+MIN_POINTS, MAX_POINTS = 1, 10  # effort points: whole numbers from 1 to 10
+# The motivation fields: frontmatter key and the `### Heading` under `## Motivation`, by the name the tools use.
+MOTIVATION = {"value": ("motivation-importance", "Importance"), "confidence": ("motivation-confidence", "Confidence"),
+              "reward": ("motivation-reward", "Reward")}
 FIELD_RE = re.compile(r"^([A-Za-z][\w-]*):\s?(.*)$")
 FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
-CHECK_RE = re.compile(r"^\s*[-*+]\s+\[([ xX])\]")
+CHECK_RE = re.compile(r"^\s*[-*+]\s+\[([ xX/?-])\]")
+# `- [ ]` open, `- [/]` doing, `- [x]` done, `- [-]` cancelled, `- [?]` question
+CHECK_STATES = {" ": "open", "/": "doing", "x": "done", "X": "done", "-": "cancelled", "?": "question"}
 
 
 # ---- Markdown helpers: Python twins of the frontmatter functions in taski_src/markdown.js ----
+
+def wpath(*parts):
+    """A workspace path from parts, leaving out empty ones: wpath("", "tasks", "x.md") is "tasks/x.md"."""
+    return "/".join(p for p in parts if p)
+
 
 def split_lines(text):
     return re.split(r"\r?\n", text)
@@ -843,10 +914,161 @@ def title_of(body, fallback):
 
 
 def checklist_progress(text):
+    """Checklist items done, of the ones that count: cancelled items (`- [-]`) do not."""
     lines = split_lines(text)
     items = [CHECK_RE.match(lines[i]) for i in prose_indexes(lines)]
-    items = [m for m in items if m]
-    return {"done": sum(1 for m in items if m.group(1) != " "), "total": len(items)}
+    states = [CHECK_STATES[m.group(1)] for m in items if m]
+    counted = [s for s in states if s != "cancelled"]
+    return {"done": sum(1 for s in counted if s == "done"), "total": len(counted)}
+
+
+def section_range(lines, heading):
+    """[first content line, end) of a `## heading` section, or None (sectionRange in markdown.js)."""
+    want, start = heading.strip().lower(), -1
+    for i in prose_indexes(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", lines[i])
+        if not m:
+            continue
+        if start >= 0 and len(m.group(1)) <= 2:
+            return start, i
+        if start < 0 and len(m.group(1)) == 2 and m.group(2).lower() == want:
+            start = i + 1
+    return (start, len(lines)) if start >= 0 else None
+
+
+def set_section_items(text, heading, items):
+    """Replace a section's top-level list items with `items`, where the first was (setSectionItems in markdown.js)."""
+    eol, lines = eol_of(text), split_lines(text)
+    written = ["- %s" % i for i in items]
+    rng = section_range(lines, heading)
+    if rng is None:
+        if not items:
+            return text
+        while lines and lines[-1] == "":
+            lines.pop()
+        return eol.join(lines + ["", "## %s" % heading, ""] + written + [""])
+    start, stop = rng
+
+    def is_item(line):
+        return re.match(r"^[-*+]\s+", line) is not None
+    inside = lines[start:stop]
+    kept = [l for l in inside if not is_item(l)]
+    if not items and all(l.strip() == "" for l in kept):
+        del lines[start - 1:stop]
+        return eol.join(lines)
+    first = next((i for i, l in enumerate(inside) if is_item(l)), -1)
+    if first >= 0:
+        body = kept[:first] + written + kept[first:]
+    else:
+        at = len(kept)
+        while at > 0 and kept[at - 1].strip() == "":
+            at -= 1
+        body = kept[:at] + [""] + written + kept[at:]
+    if written:
+        after = body.index(written[-1]) + 1
+        if after < len(body) and body[after].strip() != "":
+            body.insert(after, "")
+        elif after >= len(body) and stop < len(lines):
+            body.append("")
+    lines[start:stop] = body
+    return eol.join(lines)
+
+
+def subsection_range(lines, heading, sub):
+    rng = section_range(lines, heading)
+    if rng is None:
+        return None
+    want, start = sub.strip().lower(), -1
+    for i in range(*rng):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", lines[i])
+        if not m:
+            continue
+        if start >= 0:
+            return start, i
+        if len(m.group(1)) == 3 and m.group(2).lower() == want:
+            start = i + 1
+    return (start, rng[1]) if start >= 0 else None
+
+
+def subsection_value(text, heading, sub):
+    """The first non-empty line under `### sub` in a `## heading` section, or None."""
+    lines = split_lines(text)
+    rng = subsection_range(lines, heading, sub)
+    if rng is None:
+        return None
+    return next((lines[i].strip() for i in range(*rng) if lines[i].strip()), None)
+
+
+def set_subsection_value(text, heading, sub, value):
+    """Set the value under `### sub` (None removes the subsection); None when there is no such subsection."""
+    lines = split_lines(text)
+    rng = subsection_range(lines, heading, sub)
+    if rng is None:
+        return None
+    if value is None:
+        del lines[rng[0] - 1:rng[1]]
+        return eol_of(text).join(lines)
+    for i in range(*rng):
+        if lines[i].strip():
+            lines[i] = value
+            return eol_of(text).join(lines)
+    lines[rng[0]:rng[0]] = ["", value]
+    return eol_of(text).join(lines)
+
+
+def motivation_of(text):
+    """A README's importance (`value`), confidence and reward: the `motivation-` keys, else `### Importance`, `### Confidence` and `### Reward` under `## Motivation` (motivationFrom in projects.js)."""
+    fields, _ = frontmatter(text)
+    out = {}
+    for name, (key, sub) in MOTIVATION.items():
+        raw = fields.get(key)
+        if raw is None:
+            raw = subsection_value(text, "Motivation", sub)
+        out[name] = (raw or "").strip() if name == "reward" else scale(raw)
+    return out
+
+
+def list_entry(item):
+    """One `## Milestones` or `## Epics` item: `MVP (2026-12-01): notes` -> {name, due, notes} (listEntry in tasks.js)."""
+    m = re.match(r"^([^:(]+?)\s*(?:\((\d{4}-\d{2}-\d{2})\))?\s*(?::\s*(.*))?$", item.strip())
+    return {"name": m.group(1).strip(), "due": m.group(2) or "", "notes": (m.group(3) or "").strip()} if m else None
+
+
+def section_heading(key):
+    """The `## Heading` a list field may be written under: `blocked-by` -> `Blocked by`."""
+    return (key[:1].upper() + key[1:]).replace("-", " ")
+
+
+def relation_items(text, key):
+    """Task names in a `## Blocked by`, `## Blocks` or `## Related` list: plain names or links to the tasks."""
+    out = []
+    for item in section_items(text, section_heading(key)):
+        link = LINK_RE.search(item)
+        if link:
+            parts = [p for p in re.sub(r"[#?].*$", "", link.group(2)).rstrip("/").split("/") if p not in ("", ".", "..")]
+            if parts and parts[-1].lower() == "readme.md":
+                parts.pop()
+            name = re.sub(r"\.md$", "", parts[-1], flags=re.I) if parts else ""
+        else:
+            name = item.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def list_hrefs(fields, text, key, heading):
+    """Link targets a README lists under `key` in its frontmatter (comma-separated), else in its `## heading` section."""
+    if key in fields:
+        return split_list(fields[key])
+    return section_links(text, heading)
+
+
+def add_list_link(text, key, heading, href, title):
+    """Add a link to a README list: to its frontmatter field when the file keeps the list there, else to `## heading`."""
+    fields, _ = frontmatter(text)
+    if key in fields:
+        return set_field(text, key, ", ".join(split_list(fields[key]) + [href]))
+    return append_to_section(text, heading, "- [%s](%s)" % (re.sub(r"[\[\]]", "", title), href))
 
 
 def append_to_section(text, heading, line):
@@ -902,7 +1124,6 @@ def section_items(text, heading):
     return out
 
 
-SUB_PROJECT_HEADINGS = ("Sub-projects", "Projects")
 LINK_RE = re.compile(r'\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 
 
@@ -934,9 +1155,9 @@ def sub_project_links(text, heading):
     return out
 
 
-def linked_folder(from_dir, href):
-    """The workspace path of the folder a link names, relative to the folder `from_dir` or, starting with `/`,
-    to the workspace root. A link to a Markdown file names its folder. None for URLs and paths outside the root."""
+def linked_path(from_dir, href):
+    """The workspace path a link names, relative to the folder `from_dir` or, starting with `/`, to the workspace
+    root. None for URLs and paths outside the root."""
     if re.match(r"^[a-z][\w+.-]*:", href, re.I) or href.startswith("#") or href.startswith("//"):
         return None
     clean = unquote(href.split("#")[0].split("?")[0])
@@ -950,32 +1171,227 @@ def linked_folder(from_dir, href):
             parts.pop()
         else:
             parts.append(part)
-    if parts and parts[-1].lower().endswith(".md"):
-        parts.pop()
     return "/".join(parts) or None
 
 
-def milestone_rewards(text):
-    """Rewards of milestones from the README's `## Milestones` list: `- MVP: waitlist open`."""
-    out = {}
-    for item in section_items(text, "Milestones"):
-        m = re.match(r"^(?:\*\*(.+?)\*\*|([^:]+?))\s*(?::|\u2014|\u2013)\s*(.+)$", item)
+def linked_folder(from_dir, href):
+    """The workspace path of the folder a link names (see linked_path). A link to a Markdown file names its folder."""
+    path = linked_path(from_dir, href)
+    if path and path.lower().endswith(".md"):
+        path = path.rpartition("/")[0]
+    return path or None
+
+
+def folder_href(from_dir, folder):
+    """A link from the README in folder `from_dir` to the folder `folder` (workspace paths): `./home-automation/`."""
+    rel = posixpath.relpath(folder, from_dir or ".")
+    return (rel if rel.startswith("..") else "./" + rel) + "/"
+
+
+# ---- The parts of a task or project file the MCP tools read and write besides the frontmatter ----
+
+CHECK_MARKS = {"open": " ", "doing": "/", "done": "x", "cancelled": "-", "question": "?"}
+CHECK_ITEM_RE = re.compile(r"^(\s*[-*+]\s+\[)([ xX/?-])(\])(.*)$")
+TASK_SECTIONS = ("Files", "Blocked by", "Blocks", "Related")  # a task's sections that hold fields, not notes
+PROJECT_SECTIONS = ("Projects", "Tasks", "Files", "Milestones", "Epics", "Motivation")
+
+
+def checklist_items(text):
+    """The checklist lines, in order: [{index (from 1), state, text, line}] (checklist in markdown.js)."""
+    lines = split_lines(text)
+    out = []
+    for i in prose_indexes(lines):
+        m = CHECK_ITEM_RE.match(lines[i])
         if m:
-            name = (m.group(1) or m.group(2)).strip()
-            if name and name not in out:
-                out[name] = m.group(3).strip()
+            out.append({"index": len(out) + 1, "state": CHECK_STATES[m.group(2)], "text": m.group(4).strip(), "line": i})
+    return out
+
+
+def set_check_states(text, states):
+    """Set the state of checklist items: {index: state}, indexes as checklist_items gives them."""
+    lines = split_lines(text)
+    at = {item["index"]: item["line"] for item in checklist_items(text)}
+    for index, state in states.items():
+        m = CHECK_ITEM_RE.match(lines[at[index]])
+        lines[at[index]] = m.group(1) + CHECK_MARKS[state] + m.group(3) + m.group(4)
+    return eol_of(text).join(lines)
+
+
+def add_check_items(text, items):
+    """Add checklist lines, [(text, state)], after the last checklist item, or at the end of the file."""
+    eol, lines = eol_of(text), split_lines(text)
+    new = ["- [%s] %s" % (CHECK_MARKS[state], item) for item, state in items]
+    last = max((item["line"] for item in checklist_items(text)), default=-1)
+    if last >= 0:
+        lines[last + 1:last + 1] = new
+    else:
+        while lines and lines[-1] == "":
+            lines.pop()
+        lines += [""] + new + [""]
+    return eol.join(lines)
+
+
+def notes_of(text, sections):
+    """The free text of a file: after the frontmatter and the `# title`, without the sections that hold fields."""
+    lines = split_lines(frontmatter(text)[1])
+    for i in prose_indexes(lines):
+        if re.match(r"^#\s+\S", lines[i]):
+            del lines[i]
+            break
+    for heading in sections:
+        rng = section_range(lines, heading)
+        while rng is not None:
+            del lines[rng[0] - 1:rng[1]]
+            rng = section_range(lines, heading)
+    return "\n".join(lines).strip()
+
+
+def set_notes(text, notes, sections):
+    """Replace a file's free text (see notes_of): the frontmatter, the `# title` and the `sections` that hold
+    fields stay, in their order; `notes` go between the title and those sections."""
+    eol, lines = eol_of(text), split_lines(text)
+    end = frontmatter_end(lines)
+    head, body = lines[:end + 1], lines[end + 1:]
+    title = next((i for i in prose_indexes(body) if re.match(r"^#\s+\S", body[i])), None)
+    out = head + (body[:title + 1] if title is not None else [])
+    blocks = []
+    for heading in sections:
+        rng = section_range(body, heading)
+        if rng is not None:
+            block = body[rng[0] - 1:rng[1]]
+            while block and not block[-1].strip():
+                block.pop()
+            blocks.append((rng[0], block))
+    if notes.strip():
+        out += [""] + split_lines(notes.strip())
+    for _, block in sorted(blocks):
+        out += [""] + block
+    return eol.join(out + [""])
+
+
+def files_of(fields, text):
+    """Attached files: the `files` field (paths or URLs), else the links under `## Files`: [{href, text}]."""
+    if "files" in fields:
+        return [{"href": href, "text": ""} for href in split_list(fields["files"])]
+    out = []
+    for item in section_items(text, "Files"):
+        link = LINK_RE.search(item)
+        out.append({"href": link.group(2), "text": link.group(1)} if link else {"href": item.strip(), "text": ""})
+    return out
+
+
+def set_files(text, files):
+    """Write the attached files where the file keeps them: its `files` field, else `## Files` links."""
+    if "files" in frontmatter(text)[0]:
+        return set_field(text, "files", ", ".join(f["href"] for f in files) or None)
+    return set_section_items(text, "Files", ["[%s](%s)" % (re.sub(r"[\[\]]", "", f["text"] or f["href"].rstrip("/").rsplit("/", 1)[-1]),
+                                                         f["href"]) for f in files])
+
+
+def set_title(text, title):
+    """Set the title where the file keeps it: its `title` field, else its first `# heading` (added when missing)."""
+    if "title" in frontmatter(text)[0]:
+        return set_field(text, "title", title)
+    eol, lines = eol_of(text), split_lines(text)
+    end = frontmatter_end(lines)
+    for i in prose_indexes(lines):
+        if i > end and re.match(r"^#\s+\S", lines[i]):
+            lines[i] = "# %s" % title
+            return eol.join(lines)
+    lines[end + 1:end + 1] = ["# %s" % title, ""] if end < 0 else ["", "# %s" % title]
+    return eol.join(lines)
+
+
+def remove_section_items(text, heading, picks):
+    """Remove the top-level list items of a `## heading` section for which picks(item text) is true, with the
+    indented lines under them."""
+    lines = split_lines(text)
+    rng = section_range(lines, heading)
+    if rng is None:
+        return text
+    start, stop = rng
+    kept, i = [], start
+    while i < stop:
+        m = re.match(r"^[-*+]\s+(.+?)\s*$", lines[i])
+        if m and picks(m.group(1)):
+            i += 1
+            while i < stop and lines[i].strip() and lines[i][:1] in (" ", "\t"):
+                i += 1
+            continue
+        kept.append(lines[i])
+        i += 1
+    return eol_of(text).join(lines[:start] + kept + lines[stop:])
+
+
+def listed_folders(owner, text):
+    """The project folders a README (of project `owner`, "" for the root) lists: its `projects` field, else the
+    links under `## Projects`."""
+    fields, _ = frontmatter(text)
+    if "projects" in fields:
+        hrefs = split_list(fields["projects"])
+    else:
+        hrefs = sub_project_links(text, "Projects")
+    out = []
+    for href in hrefs:
+        folder = linked_folder(owner, href)
+        if folder and folder not in out:
+            out.append(folder)
+    return out
+
+
+def unlist_projects(text, owner, folders):
+    """A README (of project `owner`, "" for the root) without its links to the project folders in `folders`."""
+    fields, _ = frontmatter(text)
+    if "projects" in fields:
+        keep = [h for h in split_list(fields["projects"]) if linked_folder(owner, h) not in folders]
+        text = set_field(text, "projects", ", ".join(keep) or None)
+
+    def picks(item):
+        link = LINK_RE.search(item)
+        return bool(link) and linked_folder(owner, link.group(2)) in folders
+    return remove_section_items(text, "Projects", picks)
+
+
+def unlist_task(text, project, task_file):
+    """A project README without its links to one task: `tasks/x.md`, or `tasks/x/README.md` or its folder."""
+    def key(path):
+        return re.sub(r"/readme\.md$", "", (path or "").lower()).rstrip("/")
+    want = key(task_file)
+
+    def hits(href):
+        return key(linked_path(project, href)) == want
+    fields, _ = frontmatter(text)
+    if "tasks" in fields:
+        keep = [h for h in split_list(fields["tasks"]) if not hits(h)]
+        text = set_field(text, "tasks", ", ".join(keep) or None)
+
+    def picks(item):
+        link = LINK_RE.search(item)
+        return bool(link) and hits(link.group(2))
+    return remove_section_items(text, "Tasks", picks)
+
+
+def milestone_rewards(text, heading="Milestones"):
+    """Notes of milestones (or epics) from the README's `## Milestones` list: `- MVP: waitlist open`."""
+    out = {}
+    for item in section_items(text, heading):
+        e = list_entry(item)
+        if e and e["notes"] and e["name"] not in out:
+            out[e["name"]] = e["notes"]
     return out
 
 
 def efforts_from(value):
-    """Effort sizes with points, in order: `S=1, M=3, L=5`, or bare numbers `1, 2, 3, 5, 8`."""
+    """Effort sizes with points, in order: `S=1, M=3, L=5`, or bare numbers `1, 2, 3, 5, 8`. Points are whole numbers
+    from 1 to 10; others are rounded into that range (effortsFrom in tasks.js)."""
     out = []
     for i, item in enumerate(split_list(value or DEFAULT_EFFORTS)):
         m = re.match(r"^(.+?)\s*=\s*(\d+(?:\.\d+)?)$", item)
         name = m.group(1) if m else item
-        points = float(m.group(2)) if m else float(item) if re.match(r"^\d+(\.\d+)?$", item) else i + 1
+        given = float(m.group(2)) if m else float(item) if re.match(r"^\d+(\.\d+)?$", item) else i + 1
+        points = min(MAX_POINTS, max(MIN_POINTS, js_round(given)))
         if not any(e["name"] == name for e in out):
-            out.append({"name": name, "points": int(points) if points == int(points) else points})
+            out.append({"name": name, "points": points})
     return out
 
 
@@ -1010,32 +1426,49 @@ def split_list(value):
     return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
-def project_model(fields):
-    """Statuses, labels, milestones, epics, priorities and parent a project README declares (defaults when it declares none)."""
-    statuses = split_list(fields.get("statuses")) or list(DEFAULT_STATUSES)
+def project_model(fields, text=""):
+    """Statuses, labels, milestones, epics and priorities a project README declares (defaults when it declares none).
 
-    def pick(key, fallback):
-        given = [s for s in split_list(fields.get(key)) if s in statuses]
-        return given or [s for s in statuses if s in fallback]
-
-    closed = pick("closed-statuses", ("done", "cancelled"))
-    if not closed and len(statuses) > 1:
-        closed = [statuses[-1]]
-    active = [s for s in pick("active-statuses", ("doing",)) if s not in closed]
-    initial = next((s for s in statuses if s not in active and s not in closed), statuses[0])
+    Task statuses: `task-statuses-open` (board order; any after the first counts as in progress) and
+    `task-statuses-closed`.
+    Milestones and epics: the frontmatter list, else the README's `## Milestones` and `## Epics` lists (`text`)."""
+    given = list(dict.fromkeys(split_list(fields.get("task-statuses-open"))))
+    closed_given = list(dict.fromkeys(split_list(fields.get("task-statuses-closed"))))
+    open_ = given or [s for s in OPEN_STATUSES if s not in closed_given]
+    closed = [s for s in (closed_given or list(CLOSED_STATUSES)) if s not in open_]
+    active = open_[1:]
+    statuses = (open_ or ["todo"]) + closed
+    initial = statuses[0]
     milestones, seen = [], set()
-    for item in split_list(fields.get("milestones")):
-        m = re.match(r"^(.*?)\s*\((\d{4}-\d{2}-\d{2})\)$", item)
-        name = m.group(1) if m else item
-        if name and name not in seen:
-            seen.add(name)
-            milestones.append({"name": name, "due": m.group(2) if m else ""})
-    epics = [{"name": name} for name in dict.fromkeys(split_list(fields.get("epics")))]
-    priorities = list(dict.fromkeys(split_list(fields.get("priorities")))) or list(DEFAULT_PRIORITIES)
+    if "milestones" in fields or not text:
+        for item in split_list(fields.get("milestones")):
+            m = re.match(r"^(.*?)\s*\((\d{4}-\d{2}-\d{2})\)$", item)
+            name = m.group(1) if m else item
+            if name and name not in seen:
+                seen.add(name)
+                milestones.append({"name": name, "due": m.group(2) if m else ""})
+    else:
+        for item in section_items(text, "Milestones"):
+            e = list_entry(item)
+            if e and e["name"] not in seen:
+                seen.add(e["name"])
+                milestones.append({"name": e["name"], "due": e["due"]})
+    if "epics" in fields or not text:
+        epic_names = split_list(fields.get("epics"))
+    else:
+        epic_names = [e["name"] for e in (list_entry(i) for i in section_items(text, "Epics")) if e]
+    epic_notes = milestone_rewards(text, "Epics") if text else {}
+    epics = [dict({"name": name}, **({"notes": epic_notes[name]} if name in epic_notes else {}))
+             for name in dict.fromkeys(epic_names)]
+    priorities = list(dict.fromkeys(split_list(fields.get("task-priorities")))) or list(DEFAULT_PRIORITIES)
     return {"statuses": statuses, "active": active, "closed": closed, "initial": initial,
-            "labels": split_list(fields.get("labels")), "milestones": milestones, "epics": epics,
-            "priorities": priorities, "parent": (fields.get("parent") or "").strip().strip("/"),
-            "efforts": efforts_from(fields.get("efforts"))}
+            "labels": split_list(fields.get("task-labels")), "milestones": milestones, "epics": epics,
+            "priorities": priorities, "parent": "", "efforts": efforts_from(fields.get("task-efforts"))}
+
+
+def status_lists(model):
+    """{"open": [...], "closed": [...]}: a model's open statuses (the first is where new tasks start) and closed ones."""
+    return {"open": [s for s in model["statuses"] if s not in model["closed"]], "closed": list(model["closed"])}
 
 
 def status_kind(model, status):
@@ -1064,11 +1497,9 @@ TRACTION_DAYS = 14     # days in each half of the traction comparison
 MAX_ACTIVE = 3         # tasks in progress at once before "too much at once"
 WEEKS = 8              # weeks in the finished-per-week series
 STREAK_WEEKS = 52      # weeks looked back for the streak
-CHECK_IN_DAYS = 30     # days without a goal log entry before a project with a goal is due for a check-in
-CHECK_IN_QUIET_DAYS = 7  # days after a check-in during which no new check-in is due, whatever the reasons
-MAX_SLIPS = 2          # times a milestone date may move before it counts as slipping
 GAMMA = 0.02           # how much each day of delay weakens motivation
 NO_MILESTONE_DAYS = 60  # D when there is no next milestone
+ON_TRACK_FITS = (0.4, 0.7, 1, 1.5)  # fit at which the on-track score reaches 2, 3, 4 and 5
 WEIGHTS = {
     "priorityTop": 40, "priorityNone": 5, "overdue": 25, "dueIn3": 18, "dueIn7": 10,
     "nextMilestone": 20, "milestoneSoon": 10, "milestoneOverdue": 15, "unblocksEach": 8, "unblocksMax": 24,
@@ -1121,36 +1552,11 @@ def plural(n, word):
     return "%s %s%s" % (num(n), word, "" if n == 1 else "s")
 
 
-def goal_log(text):
-    """The README's `## Goal log`, oldest first: `- 2026-12-05 confidence: 3 → 2 — why` or `- 2026-12-05 check-in — note`."""
-    out = []
-    for item in section_items(text, "Goal log"):
-        m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(.+)$", item)
-        if not m or not valid_date(m.group(1)):
-            continue
-        rest = m.group(2)
-        head, _, note = rest.partition(" — ")
-        colon = head.find(":")
-        change = re.match(r"^(.*?)\s*(?:→|->)\s*(.*)$", head[colon + 1:].strip()) if colon >= 0 else None
-        field = (head[:colon] if change else head).strip()
-        if field:
-            out.append({"date": m.group(1), "field": field, "from": change.group(1).strip() if change else "",
-                        "to": change.group(2).strip() if change else "", "note": note.strip()})
-    return out
-
-
-def goal_log_line(date, field, old="", new="", note=""):
-    """One goal log line (empty values are written as `none`)."""
-    def clean(s):
-        return re.sub(r"\s+", " ", s or "").replace(" — ", " - ").strip()
-    change = "" if field == "check-in" else ": %s → %s" % (clean(old) or "none", clean(new) or "none")
-    return "- %s %s%s%s" % (date, clean(field), change, " — %s" % clean(note) if clean(note) else "")
-
-
 def engine_project(name, model, readme_text, tasks):
     """The project as the engine reads it. `tasks` are task summaries (see McpServer.task_summary) with relations linked."""
     fields, _ = frontmatter(readme_text)
     rewards = milestone_rewards(readme_text)
+    goal = motivation_of(readme_text)
     clean = []
     for t in tasks:
         t = dict(t)
@@ -1170,10 +1576,9 @@ def engine_project(name, model, readme_text, tasks):
     return {
         "path": name,
         "status": fields.get("status") or "active",
-        "value": scale(fields.get("value")) or 0,
-        "confidence": scale(fields.get("confidence")) or 0,
-        "reward": (fields.get("reward") or "").strip(),
-        "goal_log": goal_log(readme_text),
+        "value": goal["value"] or 0,
+        "confidence": goal["confidence"] or 0,
+        "reward": goal["reward"],
         "model": model,
         "milestones": [dict(m, reward=rewards.get(m["name"], "")) for m in model["milestones"]],
         "tasks": clean,
@@ -1195,7 +1600,12 @@ def is_delivered(t):
 
 
 def is_ready(t):
-    return t["kind"] != "closed" and not t["blocked"] and not (t["kind"] == "open" and WAITING_RE.search(t["status"]))
+    return t["kind"] != "closed" and not t["blocked"] and not WAITING_RE.search(t["status"])
+
+
+def is_working(t):
+    """Being worked on: an open status after the first that does not wait on something (isWorking in motivation.js)."""
+    return t["kind"] == "active" and not WAITING_RE.search(t["status"])
 
 
 def points_of(p, t):
@@ -1262,7 +1672,7 @@ def milestone_forecast(p, m, today, pace):
     fix = None
     if state in ("late", "overdue"):
         cut_points = math.ceil(points_left - pace * max(days_left, 0)) if state == "late" else 0
-        candidates = sorted((t for t in tasks if t["kind"] == "open"),
+        candidates = sorted((t for t in tasks if t["kind"] != "closed" and not is_working(t)),
                             key=lambda t: (-rank_or_none(p, t), -points_of(p, t), t["title"].casefold()))
         cut_tasks, cut = [], 0
         for t in candidates:
@@ -1272,7 +1682,6 @@ def milestone_forecast(p, m, today, pace):
             cut += points_of(p, t)
         enough = cut >= cut_points
         fix = {"move_to": projected, "cut_points": cut_points if enough else 0, "cut_tasks": cut_tasks if enough else []}
-    slips = sum(1 for e in p["goal_log"] if e["field"] == "%s due" % m["name"] and e["from"] and e["to"] and e["to"] > e["from"])
     starts = sorted(d for t in tasks for d in (t["created"], t["finished"]) if d)
     return {
         "name": m["name"], "due": due, "reward": m.get("reward") or "",
@@ -1283,7 +1692,6 @@ def milestone_forecast(p, m, today, pace):
         "days_late": days_between(due, projected) if projected and due and projected > due else 0,
         "added": sum(points_of(p, t) for t in tasks if recent(t["created"])),
         "done_recently": sum(points_of(p, t) for t in done if recent(t["finished"])),
-        "slips": slips,
         "reached": burnup[-1]["day"] if state == "done" and burnup else "",
         "fix": fix,
         "burnup": burnup, "start": starts[0] if starts else today,
@@ -1326,13 +1734,12 @@ def project_signals(p, today):
     else:
         trend = "flat"
     milestones = [milestone_forecast(p, m, today, pace) for m in p["milestones"]]
-    last_check_in = max([e["date"] for e in p["goal_log"] if e["date"] <= today] or [""])
     s = {
         "project": p["path"], "health": "steady", "health_reason": "",
         "open": len(open_tasks),
         "ready": sum(1 for t in open_tasks if is_ready(t)),
-        "active": sum(1 for t in open_tasks if t["kind"] == "active"),
-        "blocked": sum(1 for t in open_tasks if not is_ready(t) and t["kind"] != "active"),
+        "active": sum(1 for t in open_tasks if is_working(t)),
+        "blocked": sum(1 for t in open_tasks if not is_ready(t) and not is_working(t)),
         "overdue": sum(1 for t in open_tasks if t["due"] and t["due"] < today),
         "last_finished": last_finished,
         "days_since_finished": ago(last_finished) if last_finished else None,
@@ -1345,12 +1752,10 @@ def project_signals(p, today):
         "wins": sorted(sorted(in_last(0, 7), key=lambda t: t["title"].casefold()), key=lambda t: t["finished"], reverse=True),
         "weeks": weeks,
         "large_without_steps": [t for t in open_tasks if is_large_without_steps(p, t)],
-        "stuck": [t for t in open_tasks if t["kind"] == "active" and t["started"] and ago(t["started"]) > STUCK_DAYS],
+        "stuck": [t for t in open_tasks if is_working(t) and t["started"] and ago(t["started"]) > STUCK_DAYS],
         "milestones": milestones,
         "next_milestone": next((f for f in milestones if f["state"] not in ("done", "empty")), None),
         "value": p["value"], "confidence": p["confidence"], "reward": p["reward"],
-        "last_check_in": last_check_in,
-        "days_since_check_in": ago(last_check_in) if last_check_in else None,
         "motivation": None,
     }
     s["health"], s["health_reason"] = health(p, s)
@@ -1393,6 +1798,8 @@ def motivation(s, today):
         evidence = min(1, max(0.5, fit))
     else:
         evidence = 0.6 if s["health"] in ("stagnating", "abandoned") else 1
+    # What the pace says, 1 to 5 like the confidence; None without a dated next milestone or a pace.
+    on_track = 1 + sum(1 for f in ON_TRACK_FITS if fit >= f) if fit is not None and nxt["pace"] > 0 else None
     expectancy = round2(((s["confidence"] or 3) / 5) * evidence)
     value = round2(min(1, (s["value"] or 3) / 5 + (0.1 if s["reward"] else 0)))
     landing = (nxt["projected"] or nxt["due"]) if nxt else ""
@@ -1406,7 +1813,7 @@ def motivation(s, today):
         if factors[k] < factors[lever]:
             lever = k
     return {"score": js_round(100 * expectancy * value / (1 + gamma * delay)), "expectancy": expectancy,
-            "evidence": round2(evidence), "value": value, "delay": delay, "gamma": gamma, "focus": focus, "lever": lever}
+            "evidence": round2(evidence), "on_track": on_track, "value": value, "delay": delay, "gamma": gamma, "focus": focus, "lever": lever}
 
 
 def project_insights(p, s, today, limit=3):
@@ -1426,8 +1833,8 @@ def project_insights(p, s, today, limit=3):
     value = s["value"]
     if s["health"] == "abandoned":
         add("possibly-abandoned", 2, True, "Nothing happened for %d days" % s["days_since_activity"],
-            ("Value is %d of 5, and %d tasks are still open." % (value, s["open"])) if value
-            else "No value is set, and %d tasks are still open." % s["open"],
+            ("Importance is %d of 5, and %d tasks are still open." % (value, s["open"])) if value
+            else "No importance is set, and %d tasks are still open." % s["open"],
             "Decide: pause the project, or pick one task for this week." if value
             else "Decide: pause the project, or set its value and pick one task for this week.")
     overdue = next((f for f in s["milestones"] if f["state"] == "overdue"), None)
@@ -1447,11 +1854,6 @@ def project_insights(p, s, today, limit=3):
             "Move %s out (%s), or move the date to %s." % (plural(fix["cut_points"], "point"), plural(len(fix["cut_tasks"]), "task"), fix["move_to"])
             if fix["cut_tasks"] else "Finish its smallest tasks first, or move the date to %s." % fix["move_to"],
             [t for t in p["tasks"] if t["path"] in fix["cut_tasks"]])
-    slipping = next((f for f in s["milestones"] if f["state"] != "done" and f["slips"] >= MAX_SLIPS), None)
-    if slipping:
-        add("date-slipping", 2, True, "%s's date moved %d times" % (slipping["name"], slipping["slips"]),
-            "It is due %s now; each move pushed it later." % (slipping["due"] or "with no date"),
-            "Cut scope to fit the date instead of moving it again.")
     nxt = s["next_milestone"]
     # Only when some of it is older than the window: a brand-new milestone is all "added".
     if nxt and nxt["added"] >= 3 and nxt["added"] > nxt["done_recently"] and nxt["added"] < nxt["points"]:
@@ -1462,7 +1864,7 @@ def project_insights(p, s, today, limit=3):
         win = smallest_win(p, ready, s)
         days = s["days_since_finished"] if s["days_since_finished"] is not None else s["days_since_activity"]
         add("progress-starvation", 3 if value >= 4 else 2, False, "No progress for %d days" % days,
-            "%s no task was finished%s." % ("Value is %d of 5, but" % value if value else "Still",
+            "%s no task was finished%s." % ("Importance is %d of 5, but" % value if value else "Still",
                                             " since %s" % s["last_finished"] if s["last_finished"] else " yet"),
             'Finish one small task with a visible result: "%s".' % win["title"] if win
             else "Pick or write one task you can finish today.", [win] if win else [])
@@ -1489,16 +1891,11 @@ def project_insights(p, s, today, limit=3):
             "More than %d open fronts spread the effort thin." % MAX_ACTIVE, "Finish or park one before starting another.")
     if value >= 4 and not s["reward"]:
         add("reward-unclear", 1, True, "The reward is not written down",
-            "Value is %d of 5, but what finishing gives you is not said." % value,
-            "Write one line in Settings › Goal › Reward: what you get when this is done.")
+            "Importance is %d of 5, but what finishing gives you is not said." % value,
+            "Write one line in Settings › Motivation › Reward: what you get when this is done.")
     if s["confidence"] and s["confidence"] <= 2:
         add("low-confidence", 1, True, "Low confidence you can reach the goal", "Confidence is %d of 5." % s["confidence"],
             "Next, pick the task that would most reduce the doubt: a test, a question, a prototype.")
-    if (value or s["confidence"]) and (s["days_since_check_in"] is None or s["days_since_check_in"] >= CHECK_IN_DAYS):
-        add("goal-check-in", 1, True,
-            "Goal not checked for %d days" % s["days_since_check_in"] if s["last_check_in"] else "Goal never checked",
-            "The last goal log entry is from %s." % s["last_check_in"] if s["last_check_in"] else "The goal log is empty.",
-            "Check in: is the confidence still %s of 5, and is the reward still worth it?" % (s["confidence"] or "unset"))
     out.sort(key=lambda i: -i["severity"])  # stable, like Array.prototype.sort
     return out[:limit]
 
@@ -1508,14 +1905,6 @@ def smallest_win(p, ready, s):
     nxt = s["next_milestone"]["name"] if s["next_milestone"] else None
     ranked = sorted(ready, key=lambda t: (points_of(p, t), 0 if nxt is not None and t["milestone"] == nxt else 1, rank_or_none(p, t)))
     return ranked[0] if ranked else None
-
-
-def goal_review(p, s, today):
-    """The goal side of a project, for a check-in: whether one is due, why (the goal rules that fire), and the log.
-    A check-in (any goal log entry) answers the reasons for CHECK_IN_QUIET_DAYS days: none is due meanwhile."""
-    reasons = [i["id"] for i in project_insights(p, s, today, limit=100) if i["goal"]]
-    quiet = s["days_since_check_in"] is not None and s["days_since_check_in"] < CHECK_IN_QUIET_DAYS
-    return {"check_in_due": bool(reasons) and not quiet, "reasons": reasons, "log": list(reversed(p["goal_log"]))[:10]}
 
 
 def rank_tasks(p, s, today):
@@ -1558,7 +1947,7 @@ def rank_tasks(p, s, today):
         waiting = sum(1 for r in t["blocks"] if not r["closed"])
         if waiting:
             add(min(WEIGHTS["unblocksEach"] * waiting, WEIGHTS["unblocksMax"]), "unblocks %s" % plural(waiting, "task"))
-        if t["kind"] == "active":
+        if is_working(t):
             add(WEIGHTS["inProgress"], "in progress since %s" % t["started"] if t["started"] else "in progress")
         if stuck_project and is_small(p, t):
             add(WEIGHTS["smallWin"], "small, visible result")
@@ -1582,7 +1971,7 @@ def analyze(projects, today, limit=5, per_project=2):
             continue
         s = project_signals(p, today)
         reports.append({"project": p, "signals": s, "insights": project_insights(p, s, today),
-                        "next": rank_tasks(p, s, today), "goal": goal_review(p, s, today)})
+                        "next": rank_tasks(p, s, today)})
     best = sorted((r for rep in reports for r in rep["next"][:per_project]), key=lambda r: -r["score"])[:limit]
     signals = [r["signals"] for r in reports]
     return {
@@ -1598,16 +1987,6 @@ def analyze(projects, today, limit=5, per_project=2):
             "live": sum(1 for s in signals if s["health"] not in ("inactive", "finished")),
         },
     }
-
-
-def task_brief(p, t):
-    """The same short form of a task in every engine result."""
-    return {"path": t["path"], "title": t["title"], "status": t["status"], "priority": t["priority"], "effort": t["effort"],
-            "points": points_of(p, t), "due": t["due"], "milestone": t["milestone"], "started": t["started"]}
-
-
-def suggestion_out(r, p):
-    return dict(task_brief(p, r["task"]), project=r["project"], score=r["score"], reasons=r["reasons"])
 
 
 def _tool(name, title, description, properties, required, read_only=False, destructive=False,
@@ -1632,166 +2011,192 @@ def _tool(name, title, description, properties, required, read_only=False, destr
 
 
 _PATH = {"type": "string", "description": "Path relative to the workspace root, e.g. my-project/tasks/fix-bug.md"}
-_PROJECT = {"type": "string", "description": "Project path, as listed by list_projects (a sub-project may be nested: `workshop/cnc`)"}
+# The parts read_project can leave out (`include`); review only comes when asked.
+READ_PARTS = ("setup", "milestones", "epics", "motivation", "files", "notes", "projects", "tasks", "review")
+_PROJECT_PATH = {"type": "string", "description": "The project's folder path from the workspace root, like `homelab` or "
+                                                  "`homelab/home-automation`; empty for the workspace root"}
+_TASK_PATH = {"type": "string", "description": "The task's path: its project's path and its file or folder name, like "
+                                               "`homelab/k3s-cluster` (the file's path, `homelab/tasks/k3s-cluster.md`, works too)"}
 _REVISION = {"type": "string", "description": "The revision returned by read_file or an earlier write"}
 _TODAY = {"type": "string", "description": "Optional YYYY-MM-DD to compute as of (default: today)"}
 _DRY_RUN = {"type": "boolean", "description": "true: check the change and return it without writing anything"}
-_TASK_PROPS = {
-    "status": {"type": "string", "description": "One of the project's statuses (see get_project)"},
-    "priority": {"type": "string", "description": "One of the project's priorities, highest first (see get_project); empty clears it"},
-    "due": {"type": "string", "description": "Date as YYYY-MM-DD"},
-    "effort": {"type": "string", "description": "One of the project's effort sizes, like story points (see get_project); empty clears it"},
-    "started": {"type": "string", "description": "Date as YYYY-MM-DD the work started. Set automatically the first time the status becomes active"},
-    "finished": {"type": "string", "description": "Date as YYYY-MM-DD the task was finished. Set automatically when the status becomes closed, cleared when it is reopened"},
-    "milestone": {"type": "string", "description": "One of the project's milestones (when the task is delivered), or of its parent projects' (see get_project)"},
-    "epic": {"type": "string", "description": "One of the project's epics (the theme or feature the task belongs to), or of its parent projects' (see get_project)"},
-    "tags": {"type": "array", "items": {"type": "string"}, "description": "The task's labels"},
-    "blocked_by": {"type": "array", "items": {"type": "string"},
-                   "description": "Tasks that must finish before this one: each a task's file or folder name in this project, "
-                                  "or project/name with the project's path (`workshop/cnc/spindle`). Replaces the names written on this task (the entries marked declared_here "
-                                  "in list_tasks); relations written on other tasks stay."},
-    "blocks": {"type": "array", "items": {"type": "string"},
-               "description": "Tasks that wait for this one. Same names as blocked_by."},
-    "related": {"type": "array", "items": {"type": "string"}, "description": "Related tasks. Same names as blocked_by."},
+_NAMES = {"type": "array", "items": {"type": "string"}}
+_LINKS = {"type": "array", "items": {"type": ["string", "object"]},
+          "description": "Attached files, replacing the list: each a path relative to the file or a full URL, or "
+                         "{href, text}. Written where the file keeps them (`files:` or `## Files`)."}
+_TASK_FIELDS = {
+    "title": {"type": "string", "description": "The task's name"},
+    "status": {"type": "string", "description": "One of the project's task_statuses_open or task_statuses_closed. "
+                                                "Moving it sets `started` and `finished` as the spec says, unless you give them"},
+    "priority": {"type": "string", "description": "One of the project's task_priorities; empty clears it"},
+    "effort": {"type": "string", "description": "One of the project's task_efforts by name; empty clears it"},
+    "labels": dict(_NAMES, description="The task's labels, replacing them; the project's task_labels are suggestions"),
+    "labels_add": dict(_NAMES, description="Labels to add, keeping the others"),
+    "labels_remove": dict(_NAMES, description="Labels to take off, keeping the others"),
+    "notes": {"type": "string", "description": "The task's notes, replacing them: its free text after the title (Markdown, "
+                                               "several lines; checklist lines belong to it). Frontmatter, title and the "
+                                               "Files and relation sections stay. May not contain their headings "
+                                               "(`## Files`, `## Blocked by`, `## Blocks`, `## Related`) or an unclosed "
+                                               "code block; a warning names checklist items it leaves out"},
+    "notes_append": {"type": "string", "description": "Text to add at the end of the notes, before the Files and relation "
+                                                      "sections. Same rules as notes"},
+    "milestone": {"type": "string", "description": "One of the project's milestones, or of its parent projects'; empty clears it"},
+    "epic": {"type": "string", "description": "One of the project's epics, or of its parent projects'; empty clears it"},
+    "due": {"type": "string", "description": "YYYY-MM-DD; empty clears it"},
+    "created": {"type": "string", "description": "YYYY-MM-DD the task was made (set when it is created)"},
+    "started": {"type": "string", "description": "YYYY-MM-DD work started (set when it first moves past the first open status)"},
+    "finished": {"type": "string", "description": "YYYY-MM-DD it was closed (set when closed, removed when reopened)"},
+    "blocked_by": dict(_NAMES, description="Tasks that must finish first, replacing the ones written on this task: a task "
+                                           "of this project by its name (`fix-login`), another project's by its path "
+                                           "(`homelab/k3s-cluster`). Relations written on the other task stay."),
+    "blocks": dict(_NAMES, description="Tasks that wait for this one. Same names as blocked_by"),
+    "related": dict(_NAMES, description="Related tasks. Same names as blocked_by"),
+    "files": _LINKS,
+    "checklist_set": {"type": "array", "items": {"type": "object", "properties": {
+                          "index": {"type": "integer", "description": "The item's index, as read_task gives it (from 1)"},
+                          "state": {"type": "string", "enum": list(CHECK_MARKS)}}, "required": ["index", "state"]},
+                      "description": "Set checklist items' states"},
+    "checklist_add": {"type": "array", "items": {"type": ["string", "object"]},
+                      "description": "Checklist items to add after the last one: each its text, or {text, state}; "
+                                     "state is open (default), doing, done, cancelled or question"},
 }
-_TASK_OUT = {
-    "path": {"type": "string"}, "title": {"type": "string"}, "status": {"type": "string"},
-    "kind": {"type": "string", "enum": ["open", "active", "closed"]}, "priority": {"type": "string"},
-    "due": {"type": "string"}, "milestone": {"type": "string"}, "epic": {"type": "string"},
-    "created": {"type": "string"}, "started": {"type": "string"}, "finished": {"type": "string"},
-    "effort": {"type": "string"}, "points": {"type": "number", "description": "Points of the task's effort size, 0 when it has none"},
-    "tags": {"type": "array", "items": {"type": "string"}},
-    "progress": {"type": "object"}, "revision": {"type": "string"}, "slug": {"type": "string"},
-    "sha256": {"type": "string", "description": "SHA-256 of the task file's content"},
-    "blocked": {"type": "boolean", "description": "Has a blocker that is not in a closed status"},
-    "blocked_by": {"type": "array", "items": {"type": "object"}},
-    "blocks": {"type": "array", "items": {"type": "object"}},
-    "related": {"type": "array", "items": {"type": "object"}},
-    "missing_relations": {"type": "array", "items": {"type": "string"}},
+_PROJECT_FIELDS = {
+    "title": {"type": "string", "description": "The project's name"},
+    "status": {"type": "string", "enum": list(PROJECT_STATUSES)},
+    "created": {"type": "string", "description": "YYYY-MM-DD the project was created"},
+    "task_statuses_open": dict(_NAMES, description="Statuses of unfinished tasks, in board order: new tasks start in the "
+                                                   "first, the others count as in progress. Empty: the default"),
+    "task_statuses_closed": dict(_NAMES, description="Statuses of finished tasks, in board order. Empty: the default"),
+    "task_priorities": dict(_NAMES, description="Task priorities, highest first. Empty: the default"),
+    "task_efforts": {"type": "array", "items": {"type": ["string", "object"]},
+                     "description": "Effort sizes, smallest first: each `M=3`, or {name, points}; points are whole numbers "
+                                    "from 1 to 10. Empty: the default"},
+    "task_labels": dict(_NAMES, description="Suggested task labels"),
+    "milestones": {"type": "array", "items": {"type": ["string", "object"]},
+                   "description": "The milestones in order, replacing the list: each `MVP (2026-12-01)`, or {name, due, "
+                                  "notes}; notes left out are kept"},
+    "epics": {"type": "array", "items": {"type": ["string", "object"]},
+              "description": "The epics, replacing the list: each `Billing`, or {name, notes}"},
+    "milestones_set": {"type": "array", "items": {"type": ["string", "object"]},
+                       "description": "Change or add single milestones, keeping the rest: each `MVP (2027-01-10)` or {name, "
+                                      "due, notes}; only what is given changes (due \"\" removes the date). New ones go last"},
+    "milestones_remove": dict(_NAMES, description="Milestones to take off the list, by name; the rest stay"),
+    "epics_set": {"type": "array", "items": {"type": ["string", "object"]},
+                  "description": "Change or add single epics, keeping the rest: each `Billing: notes` or {name, notes}"},
+    "epics_remove": dict(_NAMES, description="Epics to take off the list, by name; the rest stay"),
+    "motivation_importance": {"type": ["integer", "null"], "description": "How much the result matters, 1 to 5; null clears it"},
+    "motivation_confidence": {"type": ["integer", "null"], "description": "How sure you are to reach it, 1 to 5; null clears it"},
+    "motivation_reward": {"type": ["string", "null"], "description": "What finishing the project gives, one line; null clears it"},
+    "files": _LINKS,
+    "projects": dict(_NAMES, description="Its sub-projects by path, replacing the list. A project added here is taken off "
+                                         "the list of the project that listed it before; one taken off that sits in a nested "
+                                         "folder is listed at the workspace root, so it stays a project"),
 }
+_TASK_OUT = {"path": {"type": "string"}, "file": {"type": "string"}, "project": {"type": "string"},
+             "title": {"type": "string"}, "status": {"type": "string"}, "changes": {"type": "array"}}
+_PROJECT_OUT = {"path": {"type": "string"}, "title": {"type": "string"}, "projects": {"type": "array"},
+                "tasks": {"type": "array"}, "changes": {"type": "array"}}
+_DELETED_OUT = {"path": {"type": "string"}, "files": {"type": "array"}, "referenced_by": {"type": "array"}}  # and `trash`
 MCP_TOOLS = [
-    _tool("list_projects", "List projects",
-          "List the projects you can use, each named by its folder path, with its `parent` project when it is a "
-          "sub-project (null for a top-level project). Call this first.", {}, [], read_only=True, idempotent=True,
-          output={"projects": {"type": "array", "items": {"type": "object"}}}),
-    _tool("get_project", "Get project overview",
-          "A project's workflow and plan: its statuses (in board order, with which are active and "
-          "closed), the status new tasks start in, labels, priorities (highest first; a task may also "
-          "have none), milestones with due date and progress (tasks done of total), epics with progress, "
-          "and its parent project and sub-projects. A milestone or epic of a parent project is listed with "
-          "`inherited_from` and may be used by this project's tasks; a project's own progress also counts "
-          "the sub-projects' tasks that use its names (`from_sub_projects`). Read this before creating or updating tasks.",
-          {"project": _PROJECT}, ["project"], read_only=True, idempotent=True,
-          output={"project": {"type": "string"}, "title": {"type": "string"}, "statuses": {"type": "array"},
-                  "priorities": {"type": "array", "items": {"type": "string"}},
-                  "milestones": {"type": "array"}, "epics": {"type": "array"},
-                  "parent": {"type": ["string", "null"]}, "sub_projects": {"type": "array"},
-                  "task_count": {"type": "integer"}}),
-    _tool("list_tasks", "List tasks",
-          "List a project's tasks with their status, priority, due date, milestone, epic, tags and checklist "
-          "progress, without reading each file. Each task lists its blocked_by, blocks and related tasks "
-          "(from both tasks' files) and `blocked`: true while a blocker is not finished. All filters are "
-          "optional and combine with AND; open_only=true with blocked=false gives the tasks ready to start. "
-          "Use read_file for a task's full text.",
-          {"project": _PROJECT,
-           "status": {"type": "string", "description": "Only tasks in this status"},
-           "milestone": {"type": "string", "description": "Only tasks in this milestone; empty string for tasks in none"},
-           "epic": {"type": "string", "description": "Only tasks in this epic; empty string for tasks in none"},
-           "tag": {"type": "string", "description": "Only tasks with this tag"},
-           "include_sub_projects": {"type": "boolean", "description": "Also list tasks of sub-projects of this project. With "
-                                    "milestone or epic, only those whose name is this project's own (they count in its progress)"},
-           "open_only": {"type": "boolean", "description": "Leave out tasks in a closed status (done, cancelled)"},
-           "blocked": {"type": "boolean", "description": "true: only tasks with an unfinished blocker; false: only tasks without one"}},
-          ["project"], read_only=True, idempotent=True,
-          output={"project": {"type": "string"}, "count": {"type": "integer"},
-                  "tasks": {"type": "array", "items": {"type": "object", "properties": _TASK_OUT}}}),
-    _tool("create_task", "Create a task",
-          "Create a task file in a project and link it under `## Tasks` in the project README. The "
-          "task starts in the project's initial status unless you pass one. Relations (blocked_by, "
-          "blocks, related) name existing tasks. Add the task body afterwards with write_file if needed.",
-          dict({"project": _PROJECT, "title": {"type": "string", "description": "The task's title (its # heading)"},
-                "single_file": {"type": "boolean", "description": "true (default): tasks/<name>.md; false: tasks/<name>/README.md so the task can hold files"}},
-               **_TASK_PROPS), ["project", "title"],
-          output=_TASK_OUT),
-    _tool("update_task", "Update task fields",
-          "Change a task's status, priority, due date, milestone, epic, tags or relations (blocked_by, "
-          "blocks, related). Changes only those frontmatter lines and keeps the rest of the file. "
-          "Values are checked against the project (see get_project); relations must name existing "
-          "tasks and may not make a task block itself, directly or through other tasks. Pass null "
-          "(or an empty list/string) to clear a field; status cannot be cleared. A relation shows on "
-          "both tasks whichever one it is written on, and the list you pass replaces only what is "
-          "written on this task. For checklists or text use write_file.",
-          {"path": dict(_PATH, description="The task file, e.g. my-project/tasks/fix-bug.md"),
-           "fields": {"type": "object", "properties": _TASK_PROPS, "additionalProperties": False,
+    _tool("read_project", "Read a project",
+          "A project as the spec describes it: title, status, task setup (task_statuses_open, task_statuses_closed, "
+          "task_priorities, task_efforts with points, task_labels), milestones and epics with notes and progress (its "
+          "own, and its parent projects' with `inherited_from`; its own count its sub-projects' tasks that use them), "
+          "motivation (importance, confidence, reward), files, notes, its sub-projects as a tree and its "
+          "tasks in board order. Without a path: the workspace root, with every project. review=true adds the motivation "
+          "engine's review: health, pace and milestone forecasts (with the fix for a late one), the motivation score "
+          "with its weakest factor (the lever), insights, and the suggested next tasks with "
+          "reasons; at the root, a line per project, the week's totals and the suggested tasks across projects. "
+          "Explain the engine's numbers; do not recompute them. To change the order, change a task's inputs.",
+          {"path": _PROJECT_PATH, "review": {"type": "boolean", "description": "Add the motivation engine's review"},
+           "include": {"type": "array", "items": {"type": "string", "enum": list(READ_PARTS)},
+                       "description": "Only these parts (default: all but review), to keep the answer small; path, title, "
+                                      "status, parent and progress always come"},
+           "today": _TODAY,
+           "limit": {"type": "integer", "description": "With review: how many suggested tasks (default 10; 5 at the root)"},
+           "per_project": {"type": "integer", "description": "With review at the root: at most this many suggested tasks from one project (default 2)"}},
+          [], read_only=True, idempotent=True, output=_PROJECT_OUT),
+    _tool("find_tasks", "Find tasks",
+          "Tasks across projects that match every filter given, without reading each one: in one project and its "
+          "sub-projects at any depth, or (no project) the whole workspace. Each comes as in read_project's list, with "
+          "its dates. Answers like \"overdue everywhere\" (kind open and active, due_before today) or \"finished this "
+          "week\" (finished_since) in one call.",
+          {"project": dict(_PROJECT_PATH, description="Search this project and its sub-projects; leave out for all"),
+           "kind": {"type": ["string", "array"], "description": "open (not started), active (in progress), closed, or a list"},
+           "status": {"type": "string"}, "label": {"type": "string"}, "priority": {"type": "string"},
+           "milestone": {"type": "string", "description": "A milestone's name; empty for tasks in none"},
+           "epic": {"type": "string", "description": "An epic's name; empty for tasks in none"},
+           "due_before": {"type": "string", "description": "YYYY-MM-DD: due before this day"},
+           "due_after": {"type": "string", "description": "YYYY-MM-DD: due after this day"},
+           "created_since": {"type": "string", "description": "YYYY-MM-DD: created on or after this day"},
+           "finished_since": {"type": "string", "description": "YYYY-MM-DD: finished on or after this day"},
+           "blocked": {"type": "boolean", "description": "true: only blocked tasks; false: only unblocked ones"},
+           "sort": {"type": "string", "enum": ["board", "due", "finished"],
+                    "description": "board (default): by project and status; due: soonest first; finished: newest first"},
+           "limit": {"type": "integer", "description": "At most this many (default 50, up to 500)"}},
+          [], read_only=True, idempotent=True,
+          output={"count": {"type": "integer"}, "truncated": {"type": "boolean"}, "tasks": {"type": "array"}}),
+    _tool("read_task", "Read a task",
+          "A task as the spec describes it: title, status (and kind: open, active or closed), priority, effort and "
+          "points, labels, milestone, epic, dates, relations from both tasks' files (`blocked` while a blocker is not "
+          "closed), files, the checklist with each item's index and state, the notes (its free text) and the revision.",
+          {"path": _TASK_PATH}, ["path"], read_only=True, idempotent=True, output=_TASK_OUT),
+    _tool("create_project", "Create a project",
+          "Create a project folder with its README (and a tasks/ folder), listed in the `## Projects` of the nearest "
+          "project above its folder, or of the workspace root. `fields` as in update_project, except projects.",
+          {"path": dict(_PROJECT_PATH, description="The new project's folder path, like `homelab/backups`"),
+           "title": {"type": "string", "description": "The project's name"},
+           "fields": {"type": "object", "properties": {k: v for k, v in _PROJECT_FIELDS.items() if k != "projects"},
+                      "additionalProperties": False},
+           "dry_run": _DRY_RUN},
+          ["path", "title"], output=_PROJECT_OUT),
+    _tool("update_project", "Update a project",
+          "Change a project's fields (the root's too, with an empty path). Values are checked; each field is written "
+          "where the file keeps it (frontmatter or its section), and only the lines that change. Lists replace the old "
+          "ones: dropping a milestone, epic or status that tasks still use is allowed, with a warning in the changes "
+          "(dry_run shows it first). Returns the project as read_project does, with the changes.",
+          {"path": _PROJECT_PATH,
+           "fields": {"type": "object", "properties": _PROJECT_FIELDS, "additionalProperties": False,
                       "description": "Only the fields to change"},
-           "revision": dict(_REVISION, description="Optional: revision from read_file/list_tasks; the update is refused if the file changed since"),
+           "revision": dict(_REVISION, description="Optional: the README's revision from read_project; refused if it changed since"),
            "dry_run": _DRY_RUN},
-          ["path", "fields"], idempotent=True, output=_TASK_OUT),
-    # -- insight: the motivation engine, read-only. Facts from code: agents explain and act on them, never redo them. --
-    _tool("whats_next", "What to work on next",
-          "The best tasks to work on next across all projects, ranked by the motivation engine (goal first: priority, "
-          "milestones, due dates, blockers; value as a multiplier), each with its score and up to 3 reasons, plus each "
-          "project's momentum in one line and totals for the last 7 days. The same ranking the Taski app shows. Present "
-          "and explain it; do not re-rank.",
-          {"today": _TODAY, "limit": {"type": "integer", "description": "How many tasks (default 5)"},
-           "per_project": {"type": "integer", "description": "At most this many from one project (default 2)"}},
-          [], read_only=True, idempotent=True,
-          output={"today": {"type": "string"}, "totals": {"type": "object"},
-                  "next": {"type": "array", "items": {"type": "object"}}, "projects": {"type": "array", "items": {"type": "object"}}}),
-    _tool("review_project", "Review a project's progress",
-          "Where one project stands today, computed by the motivation engine: momentum (moving, steady, slowing, stagnating, "
-          "overdue-milestone, abandoned, finished, inactive) and why, counts, traction (points this 14 days against the 14 "
-          "before), pace, points per week, every milestone's forecast (points left, projected date, pace needed, fit, state, "
-          "and when late or overdue a fix: the date the pace makes, or the points and tasks to move out), every insight "
-          "(most severe first, each with one suggestion and the tasks it names), large tasks with no steps, stuck tasks, "
-          "and the ready tasks ranked best first with reasons. To change the order, change a task's inputs (priority, "
-          "milestone, effort, blockers) or split it; the ranking follows.",
-          {"project": _PROJECT, "today": _TODAY, "limit": {"type": "integer", "description": "How many ranked tasks (default 10)"}},
-          ["project"], read_only=True, idempotent=True,
-          output={"project": {"type": "string"}, "today": {"type": "string"}, "health": {"type": "string"},
-                  "milestones": {"type": "array"}, "insights": {"type": "array"}, "next": {"type": "array"}}),
-    _tool("goal_review", "Review progress against the goal",
-          "How a project stands against its goal, for one project or all: value, confidence and reward; motivation after "
-          "Temporal Motivation Theory, M = (E × V) / (1 + Γ × D), with each factor and the weakest one (the lever: "
-          "expectancy, value, delay or focus) and what pulling it means; traction, the streak of weeks with work done, this "
-          "week's wins, the next milestone and its forecast, milestones reached in the last 7 days, whether a goal "
-          "check-in is due and why (the goal rules that fire; after a check-in none is due for 7 days), and the goal log "
-          "(newest first).",
-          {"project": dict(_PROJECT, description="Project path; leave out for every active project"), "today": _TODAY},
-          [], read_only=True, idempotent=True,
-          output={"today": {"type": "string"}, "projects": {"type": "array", "items": {"type": "object"}}}),
-    # -- actions: changes an agent makes after a review; each takes dry_run to show the change without making it --
-    _tool("set_goal", "Set or check in on a project's goal",
-          "Change a project's value (1-5), confidence (1-5) or reward (one line), and record each change in the README's "
-          "`## Goal log` with today's date and the note. Values given unchanged are logged as confirmed. With only a note, "
-          "records a check-in. Every change or check-in resets the check-in clock in goal_review.",
-          {"project": _PROJECT,
-           "value": {"type": ["integer", "null"], "description": "How much the result matters, 1 to 5; null clears it"},
-           "confidence": {"type": ["integer", "null"], "description": "How sure you are to reach it, 1 to 5; null clears it"},
-           "reward": {"type": ["string", "null"], "description": "What finishing gives, one line; empty or null clears it"},
-           "note": {"type": "string", "description": "Why, in one line (the user's words where you have them)"},
+          ["path"], output=_PROJECT_OUT),
+    _tool("delete_project", "Delete a project",
+          "Delete a project: move its folder, with its tasks and files, to `_trash/<time>/` at the workspace root (move "
+          "it back to restore it), and take it off the lists that link to it. Refused while it has sub-projects. Returns "
+          "the files moved, where they went and the tasks elsewhere that still name its tasks. Try dry_run first.",
+          {"path": dict(_PROJECT_PATH, description="The project's folder path"), "dry_run": _DRY_RUN},
+          ["path"], destructive=True, output=_DELETED_OUT),
+    _tool("create_task", "Create a task",
+          "Create a task in a project (tasks/<name>.md, or tasks/<name>/README.md to hold files) and link it under "
+          "`## Tasks` in the project README. It starts in the project's first open status unless `fields` say otherwise. "
+          "`fields` as in update_task.",
+          {"project": dict(_PROJECT_PATH, description="The project's path"),
+           "title": {"type": "string", "description": "The task's name"},
+           "fields": {"type": "object", "properties": {k: v for k, v in _TASK_FIELDS.items() if k not in ("title", "checklist_set")},
+                      "additionalProperties": False},
+           "single_file": {"type": "boolean", "description": "true (default): tasks/<name>.md; false: tasks/<name>/README.md"},
            "dry_run": _DRY_RUN},
-          ["project"], idempotent=False, output={"project": {"type": "string"}, "changes": {"type": "array"}}),
-    _tool("plan_milestone", "Re-plan a milestone",
-          "Move a milestone's due date and/or move tasks out of it (to another milestone or none), so the plan fits the "
-          "pace. A date change is recorded in the goal log (it counts as a slip when later). review_project's fix gives "
-          "the date the pace makes and the tasks to move out.",
-          {"project": _PROJECT, "milestone": {"type": "string", "description": "One of the project's own milestones"},
-           "due": {"type": "string", "description": "New due date YYYY-MM-DD; empty string removes the date"},
-           "move_tasks": {"type": "array", "items": {"type": "string"}, "description": "Tasks to move out: path or slug"},
-           "to_milestone": {"type": "string", "description": "Where the moved tasks go: another milestone, or empty for none (default)"},
-           "note": {"type": "string", "description": "Why, in one line"},
+          ["project", "title"], output=_TASK_OUT),
+    _tool("update_task", "Update a task",
+          "Change a task's fields. Values are checked against the project (read_project); relations must name existing "
+          "tasks and may not make a task block itself. Each field is written where the file keeps it (a relation or "
+          "files kept as a section stay there), and only the lines that change. Null or empty clears a field; status "
+          "cannot be cleared. Returns the task as read_task does, with the changes.",
+          {"path": _TASK_PATH,
+           "fields": {"type": "object", "properties": _TASK_FIELDS, "additionalProperties": False,
+                      "description": "Only the fields to change"},
+           "revision": dict(_REVISION, description="Optional: the revision from read_task; refused if the file changed since"),
            "dry_run": _DRY_RUN},
-          ["project", "milestone"], idempotent=False, output={"project": {"type": "string"}, "changes": {"type": "array"}}),
-    _tool("split_task", "Split a task into steps",
-          "Add unticked checklist items to a task (after its last checklist item, or at the end), so a large task gets "
-          "next steps it can start from. Each step one line, small enough to finish in a day. For separate tasks use "
-          "create_task.",
-          {"path": dict(_PATH, description="The task file, e.g. my-project/tasks/big-thing.md"),
-           "steps": {"type": "array", "items": {"type": "string"}, "description": "The steps, in order (1 to 12)"},
-           "revision": dict(_REVISION, description="Optional: the update is refused if the file changed since"),
+          ["path", "fields"], output=_TASK_OUT),  # not idempotent: checklist_add adds again on every call
+    _tool("delete_task", "Delete a task",
+          "Delete a task: move its file, or its folder with the files in it (for a single-file task also "
+          "<project>/files/<name>/), to `_trash/<time>/` at the workspace root, and take its link out of the project "
+          "README. Returns where it went and the tasks that still name it in a relation, to fix with update_task.",
+          {"path": _TASK_PATH,
+           "revision": dict(_REVISION, description="Optional: the revision from read_task; refused if the file changed since"),
            "dry_run": _DRY_RUN},
-          ["path", "steps"], idempotent=False, output={"path": {"type": "string"}, "changes": {"type": "array"}}),
+          ["path"], destructive=True, output=_DELETED_OUT),
     _tool("list_files", "List files",
           "List the files and folders in a folder, or with recursive=true its whole tree. Files come with size, "
           "updated_at (UTC), revision and, with hash=true, sha256 of the content. since=<ISO time> leaves out files "
@@ -1824,16 +2229,16 @@ MCP_TOOLS = [
           "files are not updated.",
           {"path": _PATH, "to": _PATH}, ["path", "to"], destructive=True),
     _tool("delete_file", "Delete file",
-          "Delete a Markdown or text file. Pass its revision to be safe. Links to it are not removed.",
+          "Delete a Markdown or text file: move it to `_trash/<time>/` at the workspace root (move it back to restore "
+          "it). Pass its revision to be safe. Links to it are not removed.",
           {"path": _PATH, "revision": _REVISION}, ["path"], destructive=True, idempotent=True),
 ]
 
-# Tools come in layers; a client may ask for only some (`--tools` or `/mcp?tools=insight,actions`), so each agent
-# sees the tools its job needs: a coach only insight, a health checker insight, records and actions.
+# Tools come in layers; a client may ask for only some (`--tools` or `/mcp?tools=read,files`), so each agent
+# sees the tools its job needs: one that only reports reads, one that acts also writes.
 TOOL_LAYERS = {
-    "records": ("list_projects", "get_project", "list_tasks", "create_task", "update_task"),
-    "insight": ("whats_next", "review_project", "goal_review"),
-    "actions": ("set_goal", "plan_milestone", "split_task"),
+    "read": ("read_project", "find_tasks", "read_task"),
+    "write": ("create_project", "update_project", "delete_project", "create_task", "update_task", "delete_task"),
     "files": ("list_files", "read_file", "write_file", "make_folder", "move_file", "delete_file"),
 }
 assert sorted(n for names in TOOL_LAYERS.values() for n in names) == sorted(t["name"] for t in MCP_TOOLS)
@@ -1856,7 +2261,7 @@ def link_relations(graph):
     index = {}
     for tasks in graph.values():
         for task in tasks:
-            index["%s/%s" % (task["_project"], task["slug"])] = task
+            index[wpath(task["_project"], task["slug"])] = task
 
     def ref(task, here):
         return {"path": task["path"], "slug": task["slug"], "title": task["title"], "status": task["status"],
@@ -1873,7 +2278,7 @@ def link_relations(graph):
         for task in tasks:
             for kind, names in task["_own"].items():
                 for name in names:
-                    target = index.get(name if "/" in name else "%s/%s" % (task["_project"], name))
+                    target = index.get(name if "/" in name else wpath(task["_project"], name))
                     if target is None:
                         task["missing_relations"].append(name)
                     elif target is not task:
@@ -1894,18 +2299,19 @@ MCP_EVENTS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "project": {"type": "string", "description": "Only tasks of this project (its path, as list_projects gives it)."},
+                "project": {"type": "string", "description": "Only tasks of this project (its path, as read_project gives it)."},
                 "status": {"type": "string", "description": "Only tasks with this status."},
                 "priority": {"type": "string", "description": "Only tasks with this priority, one of the project's priorities."},
-                "tag": {"type": "string", "description": "Only tasks that have this tag."},
+                "label": {"type": "string", "description": "Only tasks that have this label."},
             },
             "additionalProperties": False,
         },
     }
     for name, description in (
-        ("task.created", "A task was created through create_task. The payload is the new task."),
+        ("task.created", "A task was created through create_task. The payload is the new task, as read_task gives it."),
         ("task.updated", "A task was changed through update_task. The payload is the task after the change, "
                          "plus `changed`: the field names that were set."),
+        ("task.deleted", "A task was deleted through delete_task. The payload is its path, file, project and title."),
     )
 ]
 MAX_EVENT_BYTES = 256 * 1024
@@ -1947,7 +2353,7 @@ def event_matches(sub, payload):
     project = payload.get("project") or ""
     if sub["projects"] is not None and not any(project == p or project.startswith(p + "/") for p in sub["projects"]):
         return False  # the endpoint it subscribed through cannot see this project
-    return all(payload.get(k) == v if k != "tag" else v in (payload.get("tags") or [])
+    return all(payload.get(k) == v if k != "label" else v in (payload.get("labels") or [])
                for k, v in sub["filters"].items())
 
 
@@ -2308,16 +2714,28 @@ class McpServer:
         try:
             return self.text(tool(args))
         except ApiError as e:
-            hint = ""
+            message = e.message.strip()
             if e.status == HTTPStatus.PRECONDITION_FAILED:
-                hint = " Read the file again to get its current revision, redo your change on that, and retry."
-            return self.text(e.message + hint, error=True)
+                message = "%s. Read the file again to get its current revision, redo your change on that, and retry." \
+                    % message.rstrip(".")
+            return self.error_result(e.code, message, e.allowed)
         except FileNotFoundError:
-            return self.text("not found: check the path with list_files or list_projects", error=True)
+            return self.error_result("not_found", "not found: check the path with read_project or list_files")
         except (NotADirectoryError, IsADirectoryError) as e:
-            return self.text(str(e), error=True)
+            return self.error_result("invalid", str(e))
         except PermissionError as e:
-            return self.text(str(e), error=True)
+            return self.error_result("forbidden", str(e))
+
+    @classmethod
+    def error_result(cls, code, message, allowed=None):
+        """A tool error: the message as text, and {"error": {code, message, allowed}} as structured content. Codes:
+        invalid, unknown_value (with `allowed`), not_found, conflict, stale_revision, forbidden, too_large."""
+        error = {"code": code, "message": message}
+        if allowed is not None:
+            error["allowed"] = list(allowed)
+        result = cls.text(message, error=True)
+        result["structuredContent"] = {"error": error}
+        return result
 
     @staticmethod
     def text(value, error=False):
@@ -2345,26 +2763,26 @@ class McpServer:
     def load_project(self, project, inherit=True):
         """(model, readme_text) of a project; the project must exist and be allowed.
 
-        With `inherit`, the model also lists the milestones and epics of its ancestor projects (README `parent`) that
+        With `inherit`, the model also lists the milestones and epics of its ancestor projects (the projects listing it) that
         it does not declare itself, as `inherited_milestones` and `inherited_epics` (each with `from`, the declaring project).
         """
         found = self.found()
         if project not in found:
-            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s. Use a project path from list_projects: %s"
-                           % (project, ", ".join(found) or "none"))
+            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s. Projects: %s (read_project without a path lists them)"
+                           % (project, ", ".join(found) or "none"), allowed=list(found))
         try:
-            data, _ = self.workspace.read(project + "/README.md")
+            data, _ = self.workspace.read(wpath(project, "README.md"))
             text = data.decode("utf-8")
         except (FileNotFoundError, UnicodeDecodeError):
             text = ""
         fields, _ = frontmatter(text)
-        model = project_model(fields)
+        model = project_model(fields, text)
         model["parent"] = found[project]
         model["inherited_milestones"], model["inherited_epics"] = [], []
         if inherit:
             have = {"milestones": {m["name"] for m in model["milestones"]}, "epics": {e["name"] for e in model["epics"]}}
             seen, name = {project}, model["parent"]
-            while name and name not in seen:
+            while name is not None and name in self.found() and name not in seen:
                 seen.add(name)
                 try:
                     parent = self.load_project(name, inherit=False)[0]
@@ -2379,15 +2797,19 @@ class McpServer:
         return model, text
 
     def found(self):
-        """{project path: parent} of every allowed project, read once per tool call."""
+        """{project path: parent} of every allowed project, read once per tool call. The root is a project ("", with
+        no parent) when it has tasks of its own and the whole workspace is allowed; it is then the top-level projects'
+        parent (their parent is "")."""
         if getattr(self, "_found", None) is None:
-            self._found = self.workspace.project_parents()
+            parents = self.workspace.project_parents()
+            root = self.workspace.projects is None and self.workspace.root_is_project()
+            self._found = dict({"": None}, **parents) if root else parents
         return self._found
 
     def task_project(self, rel):
         """(project, rest) for a path in a project's tasks/ folder: the longest project path that matches."""
-        best = max((p for p in self.found() if rel.startswith(p + "/tasks/")), key=len, default=None)
-        return (best, rel[len(best) + len("/tasks/"):]) if best else (None, "")
+        best = max((p for p in self.found() if rel.startswith(wpath(p, "tasks") + "/")), key=len, default=None)
+        return (best, rel[len(wpath(best, "tasks")) + 1:]) if best is not None else (None, "")
 
     @staticmethod
     def owner_of(models, start, key, value):
@@ -2405,21 +2827,10 @@ class McpServer:
         return [t for name, tasks in graph.items() if name != project and self.owner_of(models, name, key, value) == project
                 for t in tasks if t[key] == value]
 
-    @staticmethod
-    def is_below(models, name, ancestor):
-        """True when `ancestor` is among the parents of project `name`."""
-        seen, q = {name}, models[name]["parent"] if name in models else ""
-        while q and q not in seen:
-            if q == ancestor:
-                return True
-            seen.add(q)
-            q = models[q]["parent"] if q in models else ""
-        return False
-
     def task_paths(self, project):
         """Every task file of a project: tasks/NAME.md and tasks/NAME/README.md."""
         try:
-            entries = self.workspace.list(project + "/tasks")
+            entries = self.workspace.list(wpath(project, "tasks"))
         except (FileNotFoundError, NotADirectoryError):
             return []
         paths = []
@@ -2434,17 +2845,21 @@ class McpServer:
 
     @staticmethod
     def task_summary(path, text, rev, model, project):
-        """The task as the tools report it. Keys starting with _ are internal (see public())."""
+        """A task as the tools read it (task_out and task_brief_out give it out). `tags` are its labels; keys starting
+        with _ are internal."""
         fields, body = frontmatter(text)
         name = path.rsplit("/", 1)[-1]
         slug = path.rsplit("/", 2)[-2] if name.lower() == "readme.md" else name[:-3]
         status = fields.get("status") or model["initial"]  # like the app: a task without one is in the first status
+        # relations: the frontmatter field, else a `## Blocked by` / `## Blocks` / `## Related` list
+        own = {kind: split_list(fields[key]) if key in fields else relation_items(text, key) for kind, key in RELATIONS.items()}
         return {
             "_project": project,
-            "_own": {kind: split_list(fields.get(key)) for kind, key in RELATIONS.items()},
+            "_own": own,
+            "_text": text,
             "path": path,
             "slug": slug,
-            "title": title_of(body, slug),
+            "title": (fields.get("title") or "").strip() or title_of(body, slug),
             "status": status,
             "kind": status_kind(model, status),
             "priority": fields.get("priority") or "",
@@ -2456,7 +2871,7 @@ class McpServer:
             "finished": fields.get("finished") or "",
             "effort": fields.get("effort") or "",
             "points": next((e["points"] for e in model["efforts"] if e["name"] == fields.get("effort")), 0),
-            "tags": split_list(fields.get("tags")),
+            "tags": split_list(fields.get("labels")),
             "progress": checklist_progress(text),
             "revision": rev,
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -2466,10 +2881,6 @@ class McpServer:
             "related": [],
             "missing_relations": [],
         }
-
-    @staticmethod
-    def public(task):
-        return {k: v for k, v in task.items() if not k.startswith("_")}
 
     def load_tasks(self, project, model):
         tasks = []
@@ -2486,9 +2897,10 @@ class McpServer:
         models, graph = {}, {}
         for name in self.found():
             try:
-                models[name], _ = self.load_project(name)
+                models[name], text = self.load_project(name)
             except ApiError:
                 continue
+            models[name]["_readme"] = text
             graph[name] = self.load_tasks(name, models[name])
         link_relations(graph)
         return models, graph
@@ -2512,21 +2924,22 @@ class McpServer:
         if names is None or not all(isinstance(n, str) and n.strip() and "," not in n and "\n" not in n for n in names):
             raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a list of task names" % kind)
         project = task["_project"]
-        index = {"%s/%s" % (p, t["slug"]): t for p, tasks in graph.items() for t in tasks}
+        index = {wpath(p, t["slug"]): t for p, tasks in graph.items() for t in tasks}
         by_path = {t["path"]: t for t in index.values()}
         stored = []
         for raw in names:
             raw = raw.strip()
             target = by_path.get(raw)
             if target is None:
-                target = index.get(raw if "/" in raw else "%s/%s" % (project, raw))
+                target = index.get(raw if "/" in raw else wpath(project, raw))
             if target is None:
                 others = sorted(t["slug"] for t in graph.get(project, []) if t is not task)
                 raise ApiError(HTTPStatus.BAD_REQUEST, "no task %r in project %s. Use a task's slug (its file or folder name) "
-                               "or project/slug. Tasks here: %s" % (raw, project, ", ".join(others[:50]) or "none"))
+                               "or project/slug. Tasks here: %s" % (raw, project, ", ".join(others[:50]) or "none"),
+                               code="unknown_value", allowed=others)
             if target is task:
                 raise ApiError(HTTPStatus.BAD_REQUEST, "a task cannot be related to itself")
-            name = target["slug"] if target["_project"] == project else "%s/%s" % (target["_project"], target["slug"])
+            name = target["slug"] if target["_project"] == project else wpath(target["_project"], target["slug"])
             if name not in stored:
                 stored.append(name)
         return stored
@@ -2549,12 +2962,12 @@ class McpServer:
 
     def check_no_cycle(self, task, own, graph):
         """`own` maps relation -> names about to be written on `task`. Refuses relations that make it block itself."""
-        index = {"%s/%s" % (p, t["slug"]): t for p, tasks in graph.items() for t in tasks}
+        index = {wpath(p, t["slug"]): t for p, tasks in graph.items() for t in tasks}
 
         def resolved(kind):  # {name: path} for the names that match a task (a file may still hold stale ones)
             out = {}
             for name in own.get(kind, []):
-                found = index.get(name if "/" in name else "%s/%s" % (task["_project"], name))
+                found = index.get(name if "/" in name else wpath(task["_project"], name))
                 if found is not None:
                     out[name] = found["path"]
             return out
@@ -2583,282 +2996,355 @@ class McpServer:
         """A field value ready for the frontmatter, or None to clear it. Raises with a fix hint."""
         if value is None or value == "" or value == []:
             if key == "status":
-                raise ApiError(HTTPStatus.BAD_REQUEST, "status cannot be cleared; choose one of: %s" % ", ".join(model["statuses"]))
+                raise ApiError(HTTPStatus.BAD_REQUEST, "status cannot be cleared; choose one of: %s" % ", ".join(model["statuses"]),
+                               allowed=model["statuses"])
             return None
-        if key == "tags":
-            tags = value if isinstance(value, list) else split_list(value) if isinstance(value, str) else None
-            if tags is None or not all(isinstance(t, str) and t.strip() and "," not in t and "\n" not in t for t in tags):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "tags must be a list of non-empty strings without commas")
-            return ", ".join(t.strip() for t in tags)
+        if key == "labels":
+            labels = value if isinstance(value, list) else split_list(value) if isinstance(value, str) else None
+            if labels is None or not all(isinstance(t, str) and t.strip() and "," not in t and "\n" not in t for t in labels):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "labels must be a list of non-empty strings without commas")
+            return ", ".join(t.strip() for t in labels)
         if not isinstance(value, str) or "\n" in value or "\r" in value:
             raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a single-line string" % key)
         value = value.strip()
         if key == "status" and value not in model["statuses"]:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown status %r; this project uses: %s" % (value, ", ".join(model["statuses"])))
+            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown status %r; this project uses: %s" % (value, ", ".join(model["statuses"])),
+                           code="unknown_value", allowed=model["statuses"])
         if key == "priority" and value not in model["priorities"]:
             raise ApiError(HTTPStatus.BAD_REQUEST, "unknown priority %r; this project's priorities, highest first: %s. To change "
-                           "them, edit `priorities:` in the project README first." % (value, ", ".join(model["priorities"])))
+                           "them, change task_priorities with update_project first." % (value, ", ".join(model["priorities"])),
+                           code="unknown_value", allowed=model["priorities"])
         if key in DATE_FIELDS and not valid_date(value):
             raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a real date as YYYY-MM-DD, got %r" % (key, value))
         if key == "effort" and value not in [e["name"] for e in model["efforts"]]:
             raise ApiError(HTTPStatus.BAD_REQUEST, "unknown effort %r; this project's effort sizes, smallest first: %s. To change "
-                           "them, edit `efforts:` in the project README first." % (
-                               value, ", ".join("%s (%s points)" % (e["name"], e["points"]) for e in model["efforts"])))
+                           "them, change task_efforts with update_project first." % (
+                               value, ", ".join("%s (%s points)" % (e["name"], e["points"]) for e in model["efforts"])),
+                           code="unknown_value", allowed=[e["name"] for e in model["efforts"]])
         for field, kind in (("milestone", "milestones"), ("epic", "epics")):
             names = [i["name"] for i in model[kind] + model.get("inherited_" + kind, [])]
             if key == field and value not in names:
                 raise ApiError(HTTPStatus.BAD_REQUEST, "unknown %s %r; this project's %s (its own and its parent projects'): %s. "
-                               "To add one, extend `%s:` in the project README first." % (field, value, kind, ", ".join(names) or "none", kind))
+                               "To add one, add it to %s with update_project first." % (field, value, kind, ", ".join(names) or "none", kind),
+                               code="unknown_value", allowed=names)
         return value
 
-    # -- tools --
+    # -- paths, values and output --
 
-    def tool_list_projects(self, args):
-        ws = self.workspace
-        projects = []
-        for name, parent in self.found().items():
-            has_readme = os.path.isfile(os.path.join(ws.root, *name.split("/"), "README.md"))
-            projects.append({"name": name, "readme": name + "/README.md" if has_readme else None, "parent": parent or None})
-        return {"projects": projects}
+    @staticmethod
+    def clean_path(value, what="path"):
+        """A project or task path as given: slashes trimmed, "" for the root."""
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a string" % what)
+        path = value.replace("\\", "/").strip().strip("/")
+        return "" if path == "." else path
 
-    def tool_get_project(self, args):
-        project = self.arg(args, "project")
-        model, text = self.load_project(project)
+    def check_project(self, path):
+        if path and path not in self.found():
+            raise ApiError(HTTPStatus.NOT_FOUND, "no such project: %s. Projects: %s (read_project without a path lists them)"
+                           % (path, ", ".join(self.found()) or "none"), allowed=list(self.found()))
+
+    def readme(self, path):
+        """(README path, text, revision) of a project ("" for the root); text "" and revision None when it has none."""
+        rel = "%s/README.md" % path if path else "README.md"
+        try:
+            data, rev = self.workspace.read(rel)
+            return rel, data.decode("utf-8"), rev
+        except (FileNotFoundError, UnicodeDecodeError):
+            return rel, "", None
+
+    @staticmethod
+    def task_name(file):
+        """A task's name, from its file: tasks/NAME.md or tasks/NAME/README.md."""
+        parts = file.split("/")
+        return parts[-2] if parts[-1].lower() == "readme.md" else parts[-1][:-3]
+
+    def resolve_task(self, value):
+        """(project, file, name) of a task given by its path (`homelab/k3s-cluster`) or its file's path."""
+        raw = self.clean_path(value)
+        if not raw:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "path must name a task: its project's path and its name, like homelab/k3s-cluster")
+        if raw.lower().endswith(".md"):
+            full, rel = self.workspace.resolve(raw)
+            project, rest = self.task_project(rel)
+            parts = rest.split("/")
+            if project is not None and os.path.isfile(full) and (len(parts) == 1 or (len(parts) == 2 and parts[1].lower() == "readme.md")):
+                return project, rel, self.task_name(rel)
+            raise ApiError(HTTPStatus.NOT_FOUND, "no task file at %s" % raw)
+        project, _, name = raw.rpartition("/")
+        if project not in self.found():
+            raise ApiError(HTTPStatus.NOT_FOUND, "no task %s: a task's path is its project's path and its name, like "
+                           "homelab/k3s-cluster. Projects: %s" % (raw, ", ".join(self.found()) or "none"), allowed=list(self.found()))
+        for file in (wpath(project, "tasks", name + ".md"), wpath(project, "tasks", name, "README.md")):
+            if os.path.isfile(self.workspace.resolve(file)[0]):
+                return project, file, name
+        names = sorted(wpath(project, self.task_name(p)) for p in self.task_paths(project))
+        raise ApiError(HTTPStatus.NOT_FOUND, "no task %r in project %s. Its tasks: %s"
+                       % (name, project, ", ".join(names[:50]) or "none"), allowed=names)
+
+    @staticmethod
+    def line_value(key, value):
+        """A one-line string argument, spaces collapsed; "" for None."""
+        if value is None:
+            return ""
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a single-line string" % key)
+        return " ".join(value.split())
+
+    @classmethod
+    def line_arg(cls, args, key):
+        return cls.line_value(key, args.get(key))
+
+    @staticmethod
+    def name_list(key, value):
+        """A list of names (a list, or one comma-separated string); [] for None or empty."""
+        if value is None or value == "":
+            return []
+        names = value if isinstance(value, list) else split_list(value) if isinstance(value, str) else None
+        if names is None or not all(isinstance(n, str) and n.strip() and "," not in n and "\n" not in n and "\r" not in n
+                                    for n in names):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a list of names, each without commas" % key)
+        return list(dict.fromkeys(" ".join(n.split()) for n in names))
+
+    @staticmethod
+    def checked_links(value):
+        """Files to attach: [{href, text}] from paths, URLs or {href, text}."""
+        if value is None or value == "":
+            return []
+        if not isinstance(value, list):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "files must be a list of paths or URLs, or of {href, text}")
+        out = []
+        for item in value:
+            href, text = (item, "") if isinstance(item, str) else (item.get("href"), item.get("text") or "") \
+                if isinstance(item, dict) else (None, "")
+            if not isinstance(href, str) or not href.strip() or re.search(r"[\s,]", href.strip()) or not isinstance(text, str) \
+                    or "\n" in text:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "each file must be a path or URL without spaces or commas, or {href, text}")
+            out.append({"href": href.strip(), "text": " ".join(text.split())})
+        return out
+
+    @staticmethod
+    def project_title(path, text):
         fields, body = frontmatter(text)
-        models, graph = self.load_graph()
-        tasks = graph.get(project, [])
+        return (fields.get("title") or "").strip() or title_of(body, path.rsplit("/", 1)[-1] if path else "Taski")
 
-        def rolled_up(key, value):
-            """Tasks of sub-projects whose milestone/epic `value` is declared by this project."""
-            return self.rolled_up_tasks(models, graph, project, key, value)
+    @staticmethod
+    def task_ref(task):
+        return wpath(task["_project"], task["slug"])
 
-        rewards = milestone_rewards(text)
+    @staticmethod
+    def relation_out(r):
+        return {"path": wpath(r["project"], r["slug"]), "title": r["title"], "status": r["status"],
+                "closed": r["closed"], "written_here": r["declared_here"]}
 
-        def grouped(key, declared, inherited):
-            """Own, used-but-unlisted and inherited names, each with progress (tasks done of total).
+    def task_brief_out(self, t):
+        """A task in a project's list."""
+        return {"path": self.task_ref(t), "project": t["_project"], "title": t["title"], "status": t["status"],
+                "kind": t["kind"], "priority": t["priority"], "effort": t["effort"], "points": t["points"],
+                "labels": t["tags"], "milestone": t["milestone"], "epic": t["epic"], "due": t["due"],
+                "created": t["created"], "started": t["started"], "finished": t["finished"], "progress": t["progress"],
+                "blocked": t["blocked"], **{kind: [self.relation_out(r)["path"] for r in t[kind]] for kind in RELATIONS}}
 
-            An own name counts the sub-projects' tasks that use it too (`from_sub_projects`)."""
-            names = {item["name"] for item in declared}
-            inherited_names = {item["name"] for item in inherited}
-            extra = sorted({t[key] for t in tasks if t[key] and t[key] not in names | inherited_names})
-            out = []
-            rows = [(item, True, None) for item in declared]
-            rows += [({"name": n, "due": ""} if key == "milestone" else {"name": n}, False, None) for n in extra]
-            rows += [({k: v for k, v in item.items() if k != "from"}, True, item["from"]) for item in inherited]
-            for item, listed, source in rows:
-                mine = [t for t in tasks if t[key] == item["name"]]
-                sub = rolled_up(key, item["name"]) if listed and source is None else []
-                every = mine + sub
-                closed = sum(1 for t in every if t["kind"] == "closed")
-                entry = dict(item, listed=listed, total=len(every), done=closed, open=len(every) - closed, from_sub_projects=len(sub))
-                entry["points"] = sum(t["points"] for t in every)
-                entry["points_done"] = sum(t["points"] for t in every if t["kind"] == "closed")
-                if key == "milestone" and rewards.get(item["name"]):
-                    entry["reward"] = rewards[item["name"]]
-                if source:
-                    entry["inherited_from"] = source
-                out.append(entry)
-            return out
-
-        milestones = grouped("milestone", model["milestones"], model["inherited_milestones"])
-        epics = grouped("epic", model["epics"], model["inherited_epics"])
-        sub_projects = []
-        for name in sorted(graph):
-            if models[name]["parent"] != project or name == project:
-                continue
-            sub_text = self.load_project(name, inherit=False)[1]
-            sub_fields, sub_body = frontmatter(sub_text)
-            sub_tasks = graph[name]
-            closed = sum(1 for t in sub_tasks if t["kind"] == "closed")
-            sub_projects.append({"name": name, "title": title_of(sub_body, name), "status": sub_fields.get("status") or "active",
-                                 "total": len(sub_tasks), "done": closed, "open": len(sub_tasks) - closed})
+    def task_out(self, t):
+        """A task as read_task gives it."""
+        text = t["_text"]
+        fields, _ = frontmatter(text)
         return {
-            "project": project,
-            "title": title_of(body, project),
-            "status": fields.get("status") or "active",
-            "statuses": model["statuses"],
-            "active_statuses": model["active"],
-            "closed_statuses": model["closed"],
-            "initial_status": model["initial"],
-            "labels": model["labels"],
-            "priorities": model["priorities"],
-            "efforts": model["efforts"],
-            "value": scale(fields.get("value")),
-            "confidence": scale(fields.get("confidence")),
-            "reward": (fields.get("reward") or "").strip() or None,
-            "milestones": milestones,
-            "epics": epics,
-            "parent": model["parent"] or None,
-            "sub_projects": sub_projects,
-            "task_count": len(tasks),
-            "open_task_count": sum(1 for t in tasks if t["kind"] != "closed"),
-            "blocked_task_count": sum(1 for t in tasks if t["kind"] != "closed" and t["blocked"]),
+            "path": self.task_ref(t), "file": t["path"], "project": t["_project"], "title": t["title"],
+            "status": t["status"], "kind": t["kind"], "priority": t["priority"], "effort": t["effort"], "points": t["points"],
+            "labels": t["tags"], "milestone": t["milestone"], "epic": t["epic"], "due": t["due"], "created": t["created"],
+            "started": t["started"], "finished": t["finished"], "blocked": t["blocked"],
+            **{kind: [self.relation_out(r) for r in t[kind]] for kind in RELATIONS},
+            "missing_relations": t["missing_relations"],
+            "files": files_of(fields, text),
+            "checklist": [{k: item[k] for k in ("index", "state", "text")} for item in checklist_items(text)],
+            "progress": t["progress"],
+            "notes": notes_of(text, TASK_SECTIONS),
+            "revision": t["revision"], "sha256": t["sha256"],
         }
 
-    def tool_list_tasks(self, args):
-        project = self.arg(args, "project")
-        model, _ = self.load_project(project)
-        status = self.arg(args, "status", False)
-        milestone = self.arg(args, "milestone", False)
-        epic = self.arg(args, "epic", False)
-        tag = self.arg(args, "tag", False)
-        flags = {}
-        for key in ("open_only", "blocked", "include_sub_projects"):
-            flags[key] = args.get(key)
-            if flags[key] is not None and not isinstance(flags[key], bool):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be true or false" % key)
+    @staticmethod
+    def progress(tasks):
+        closed = [t for t in tasks if t["kind"] == "closed"]
+        return {"tasks": len(tasks), "open": len(tasks) - len(closed), "done": len(closed),
+                "blocked": sum(1 for t in tasks if t["kind"] != "closed" and t["blocked"]),
+                "points": sum(t["points"] for t in tasks), "points_done": sum(t["points"] for t in closed)}
+
+    # -- read --
+
+    def tool_read_project(self, args):
+        path = self.clean_path(args.get("path"))
+        self.check_project(path)
+        review = self.flag(args, "review")
+        include = args.get("include")
+        if include is None:
+            include = [p for p in READ_PARTS if p != "review"]
+        if not isinstance(include, list) or any(p not in READ_PARTS for p in include):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "include must be a list of: %s" % ", ".join(READ_PARTS),
+                           code="unknown_value", allowed=list(READ_PARTS))
+        review = review or "review" in include
         models, graph = self.load_graph()
-        tasks = list(graph.get(project, []))
-        if flags["include_sub_projects"]:
-            # Tasks of projects below this one. With a milestone or epic filter only those whose name resolves here.
-            below = [n for n in graph if n != project and self.is_below(models, n, project)]
-            for name in below:
-                for t in graph[name]:
-                    if (milestone is None or (milestone and t["milestone"] == milestone
-                                              and self.owner_of(models, name, "milestone", milestone) == project)) and \
-                       (epic is None or (epic and t["epic"] == epic and self.owner_of(models, name, "epic", epic) == project)):
-                        tasks.append(t)
-        if status is not None:
-            tasks = [t for t in tasks if t["status"] == status]
-        if milestone is not None:
-            tasks = [t for t in tasks if t["milestone"] == milestone]
-        if epic is not None:
-            tasks = [t for t in tasks if t["epic"] == epic]
-        if tag is not None:
-            tasks = [t for t in tasks if tag in t["tags"]]
-        if flags["open_only"]:
-            tasks = [t for t in tasks if t["kind"] != "closed"]
-        if flags["blocked"] is not None:
-            tasks = [t for t in tasks if t["blocked"] == flags["blocked"]]
+        rel, text, rev = self.readme(path)
+        fields, _ = frontmatter(text)
+        model = models[path] if path in models else dict(project_model(fields, text), inherited_milestones=[], inherited_epics=[])
+        # The root's progress counts every task, its list only its own (none unless the root is a project).
+        tasks = [t for ts in graph.values() for t in ts] if not path else graph.get(path, [])
+        lists = status_lists(model)
+        motivation = motivation_of(text)
         order = {s: i for i, s in enumerate(model["statuses"])}
-        tasks.sort(key=lambda t: (order.get(t["status"], len(order)), t["title"].lower()))
-        return {"project": project, "count": len(tasks), "tasks": [self.public(t) for t in tasks]}
+        out = {
+            "path": path, "file": rel if rev else None, "revision": rev, "title": self.project_title(path, text),
+            "status": fields.get("status") or "active", "created": fields.get("created") or "",
+            "parent": models[path]["parent"] if path in models else None, "progress": self.progress(tasks),
+        }
+        if "setup" in include:
+            out.update({"task_statuses_open": lists["open"], "task_statuses_closed": lists["closed"],
+                        "task_priorities": model["priorities"], "task_efforts": model["efforts"], "task_labels": model["labels"]})
+        if "milestones" in include:
+            out["milestones"] = self.plan_items("milestone", path, model, text, models, graph)
+        if "epics" in include:
+            out["epics"] = self.plan_items("epic", path, model, text, models, graph)
+        if "motivation" in include:
+            out.update({"motivation_importance": motivation["value"], "motivation_confidence": motivation["confidence"],
+                        "motivation_reward": motivation["reward"] or None})
+        if "files" in include:
+            out["files"] = files_of(fields, text)
+        if "notes" in include:
+            out["notes"] = notes_of(text, PROJECT_SECTIONS)
+        if "projects" in include:
+            out["projects"] = self.project_tree(path, models, graph)
+        if "tasks" in include:
+            out["tasks"] = [self.task_brief_out(t) for t in sorted(graph.get(path, []), key=lambda t: (
+                order.get(t["status"], len(order)), t["title"].lower()))]
+        if review:
+            out["review"] = self.review(path, args)
+        return out
 
-    def tool_create_task(self, args):
-        project = self.arg(args, "project")
-        title = " ".join(self.arg(args, "title").split())
-        if not title:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "title must not be empty")
-        single = args.get("single_file", True)
-        if not isinstance(single, bool):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "single_file must be true or false")
-        model, readme = self.load_project(project)
-        values = {}
-        for key in TASK_FIELDS:
-            if key in args:
-                value = self.checked_value(key, args[key], model)
-                if value is not None:
-                    values[key] = value
-        base = slugify(title)
-        slug, n = base, 2
+    def plan_items(self, key, project, model, text, models, graph):
+        """A project's milestones or epics, each with notes and progress: its own (counting the sub-projects' tasks
+        that use them), names its tasks use that it does not list (`listed`: false) and its parents' (`inherited_from`)."""
+        tasks = graph.get(project, [])
+        heading = "Milestones" if key == "milestone" else "Epics"
+        own, inherited = model[key + "s"], model["inherited_" + key + "s"]
+        names = {i["name"] for i in own} | {i["name"] for i in inherited}
+        extra = sorted({t[key] for t in tasks if t[key] and t[key] not in names})
+        rows = [(item, True, None) for item in own] + [({"name": n}, False, None) for n in extra]
+        rows += [(item, True, item["from"]) for item in inherited]
+        out = []
+        for item, listed, source in rows:
+            notes_text = text if source is None else models.get(source, {}).get("_readme", "")
+            notes = milestone_rewards(notes_text, heading).get(item["name"], "") if notes_text else ""
+            mine = [t for t in tasks if t[key] == item["name"]]
+            sub = self.rolled_up_tasks(models, graph, project, key, item["name"]) if listed and source is None and project in models else []
+            entry = {"name": item["name"]}
+            if key == "milestone":
+                entry["due"] = item.get("due", "")
+            entry["notes"] = notes or item.get("notes", "")
+            if not listed:
+                entry["listed"] = False
+            if source is not None:
+                entry["inherited_from"] = source
+            entry["progress"] = dict(self.progress(mine + sub), from_sub_projects=len(sub))
+            out.append(entry)
+        return out
 
-        def path_for(name):
-            return "%s/tasks/%s" % (project, name + ".md" if single else name + "/README.md")
+    def project_tree(self, parent, models, graph):
+        """The projects one level below `parent` ("" for the root), each with its own below it."""
+        out = []
+        for name in sorted(models):
+            up = models[name]["parent"]
+            if name == parent or not (up == parent or (not parent and up not in models)):
+                continue
+            readme = models[name].get("_readme", "")
+            out.append({"path": name, "title": self.project_title(name, readme),
+                        "status": frontmatter(readme)[0].get("status") or "active",
+                        "progress": self.progress(graph.get(name, [])), "projects": self.project_tree(name, models, graph)})
+        return out
 
-        def taken(name):  # tasks/NAME.md and tasks/NAME/ would be the same task name
-            return any(os.path.exists(self.workspace.resolve("%s/tasks/%s" % (project, name + ext))[0]) for ext in (".md", ""))
-
-        while taken(slug):
-            slug = "%s-%d" % (base, n)
-            n += 1
-        path = path_for(slug)
-        relations = {}
-        if any(kind in args for kind in RELATIONS):
-            _, graph = self.load_graph()
-            new = {"_project": project, "path": path, "title": title, "_own": {}}
-            for kind in RELATIONS:
-                names = self.checked_relation(kind, args.get(kind), new, graph) if kind in args else None
-                if names:
-                    relations[kind] = names
-            self.check_no_cycle(new, relations, graph)
-        # New tasks start with "normal" when the project lists it, else with no priority.
-        head = ["---", "type: task", "status: %s" % model["initial"]]
-        if "normal" in model["priorities"]:
-            head.append("priority: normal")
-        text = "\n".join(head + ["created: %s" % datetime.date.today().isoformat(), "---", "", "# %s" % title, "", ""])
-        for key in TASK_FIELDS:
-            if key in values:
-                text = set_field(text, key, values[key])
-        day = datetime.date.today().isoformat()
-        for key, value in status_dates(model, {k: values.get(k) for k in DATE_FIELDS if values.get(k)},
-                                       model["initial"], values.get("status", model["initial"]), day).items():
-            if key not in values:
-                text = set_field(text, key, value)
-        for kind, names in relations.items():
-            text = set_field(text, RELATIONS[kind], ", ".join(names))
-        self.workspace.make_dir("%s/tasks" % project)
-        if not single:
-            self.workspace.make_dir("%s/tasks/%s" % (project, slug))
-        self.workspace.write(path, text.encode("utf-8"), if_none_match="*")
-
-        link = "- [%s](%s)" % (re.sub(r"[\[\]]", "", title), path[len(project) + 1:])
-        readme_path = project + "/README.md"
-        if readme:
-            _, readme_rev = self.workspace.read(readme_path)
-            self.workspace.write(readme_path, append_to_section(readme, "Tasks", link).encode("utf-8"), if_match=readme_rev)
+    def tool_find_tasks(self, args):
+        project = self.clean_path(args.get("project"))
+        self.check_project(project)
+        models, graph = self.load_graph()
+        if project:
+            def below(name):  # the project itself or one under it, at any depth
+                seen = set()
+                while name is not None and name not in seen:
+                    if name == project:
+                        return True
+                    seen.add(name)
+                    name = models[name]["parent"] if name in models else None
+                return False
+            names = [n for n in graph if below(n)]
         else:
-            fresh = "\n".join(["---", "type: project", "status: active", "---", "", "# %s" % project.rsplit("/", 1)[-1], "",
-                               "## Tasks", "", link, ""])
-            self.workspace.write(readme_path, fresh.encode("utf-8"), if_none_match="*")
-        created = self.public(self.find_task(self.load_graph()[1], path))
-        emit_mcp_event("task.created", dict(created, project=project))
-        return created
+            names = list(graph)
+        kinds = args.get("kind")
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        if kinds is not None and (not isinstance(kinds, list) or any(k not in ("open", "active", "closed") for k in kinds)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "kind must be open, active or closed, or a list of them",
+                           code="unknown_value", allowed=["open", "active", "closed"])
+        text_filters = {}
+        for key in ("status", "label", "priority", "milestone", "epic"):
+            if key in args:
+                text_filters[key] = self.line_value(key, args[key])
+        days = {}
+        for key in ("due_before", "due_after", "created_since", "finished_since"):
+            if key in args:
+                days[key] = self.line_value(key, args[key])
+                if not valid_date(days[key]):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a real date as YYYY-MM-DD" % key)
+        blocked = args.get("blocked")
+        if blocked is not None and not isinstance(blocked, bool):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "blocked must be true or false")
+        sort = args.get("sort", "board")
+        if sort not in ("board", "due", "finished"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "sort must be board, due or finished", code="unknown_value",
+                           allowed=["board", "due", "finished"])
+        limit = args.get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "limit must be a whole number from 1 to 500")
 
-    def tool_update_task(self, args):
-        path = self.arg(args, "path")
-        fields = args.get("fields")
-        allowed = TASK_FIELDS + tuple(RELATIONS)
-        if not isinstance(fields, dict) or not fields:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object with at least one of: %s" % ", ".join(allowed))
-        unknown = [k for k in fields if k not in allowed]
-        if unknown:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "cannot set %s here; allowed: %s. Use write_file for other fields."
-                           % (", ".join(unknown), ", ".join(allowed)))
-        project, rest = self.task_project(self.workspace.resolve(path)[1])
-        if not project or not rest.lower().endswith(".md"):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "path must be a task file like <project>/tasks/<name>.md")
-        model, _ = self.load_project(project)
-        data, current = self.workspace.read(path)
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ApiError(HTTPStatus.CONFLICT, "not a UTF-8 text file")
-        wanted = self.arg(args, "revision", False)
-        if wanted and wanted != current:
-            raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
-        checked = {k: self.checked_value(k, v, model) for k, v in fields.items() if k in TASK_FIELDS}
-        relations = {}
-        if any(k in fields for k in RELATIONS):
-            _, graph = self.load_graph()
-            task = self.find_task(graph, path)
-            if task is None:
-                raise ApiError(HTTPStatus.BAD_REQUEST, "not a task of project %s: %s" % (project, path))
-            for kind in RELATIONS:
-                if kind in fields:
-                    relations[kind] = self.checked_relation(kind, fields[kind], task, graph)
-            # the lists as they will be on this task, for the cycle check
-            final = {kind: relations[kind] if kind in relations else task["_own"][kind] for kind in RELATIONS}
-            self.check_no_cycle(task, {k: v or [] for k, v in final.items()}, graph)
-        # A status change also sets or clears `started` and `finished`, unless the caller gives them.
-        old_fields = frontmatter(text)[0]
-        old_status = old_fields.get("status") or "todo"
-        if "status" in checked and checked["status"] != old_status:
-            for key, value in status_dates(model, old_fields, old_status, checked["status"], datetime.date.today().isoformat()).items():
-                checked.setdefault(key, value)
-        for key in TASK_FIELDS:  # a fixed order, whatever order the caller used
-            if key in checked:
-                text = set_field(text, key, checked[key])
-        for kind, names in relations.items():
-            text = set_field(text, RELATIONS[kind], ", ".join(names) if names else None)
-        if self.flag(args, "dry_run"):
-            return {"dry_run": True, "path": path, "fields": dict(checked, **{k: v or None for k, v in relations.items()}),
-                    "changes": ["%s: %s" % (k, "cleared" if v is None else v) for k, v in checked.items()]}
-        self.workspace.write(path, text.encode("utf-8"), if_match=current)
-        updated = self.public(self.find_task(self.load_graph()[1], path))
-        emit_mcp_event("task.updated", dict(updated, project=project, changed=sorted(fields)))
-        return updated
+        def keep(t):
+            if kinds is not None and t["kind"] not in kinds:
+                return False
+            for key, value in text_filters.items():
+                if key == "label":
+                    if value not in t["tags"]:
+                        return False
+                elif t[key] != value:
+                    return False
+            due = t["due"] if DATE_RE.match(t["due"]) else ""
+            if "due_before" in days and not (due and due < days["due_before"]):
+                return False
+            if "due_after" in days and not (due and due > days["due_after"]):
+                return False
+            if "created_since" in days and not (t["created"] and t["created"] >= days["created_since"]):
+                return False
+            if "finished_since" in days and not (t["finished"] and t["finished"] >= days["finished_since"]):
+                return False
+            return blocked is None or t["blocked"] == blocked
 
-    # -- motivation engine (insight) --
+        found = [t for n in sorted(names) for t in graph[n] if keep(t)]
+        if sort == "due":
+            found.sort(key=lambda t: (t["due"] or "9999", t["title"].lower()))
+        elif sort == "finished":
+            found.sort(key=lambda t: (t["finished"] or ""), reverse=True)
+        else:
+            def board(t):
+                order = models[t["_project"]]["statuses"] if t["_project"] in models else []
+                return (t["_project"], order.index(t["status"]) if t["status"] in order else len(order), t["title"].lower())
+            found.sort(key=board)
+        return {"count": len(found), "truncated": len(found) > limit, "tasks": [self.task_brief_out(t) for t in found[:limit]]}
+
+    def tool_read_task(self, args):
+        _, file, _ = self.resolve_task(args.get("path"))
+        task = self.find_task(self.load_graph()[1], file)
+        if task is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, "no task at %s" % file)
+        return self.task_out(task)
+
+    # -- the motivation engine's review --
 
     def engine_run(self, args):
         """(today, projects as the engine reads them, titles) over every allowed project."""
@@ -2868,8 +3354,8 @@ class McpServer:
         models, graph = self.load_graph()
         projects, titles = [], {}
         for name in graph:
-            text = self.load_project(name)[1]
-            titles[name] = title_of(frontmatter(text)[1], name)
+            text = models[name]["_readme"]
+            titles[name] = self.project_title(name, text)
             projects.append(engine_project(name, models[name], text, graph[name]))
         return today, projects, titles
 
@@ -2881,242 +3367,728 @@ class McpServer:
         return value
 
     @staticmethod
-    def forecast_out(f, burnup=False):
-        """A forecast for agents: pace per week instead of per day; the burn-up only where asked."""
+    def forecast_out(f, paths, burnup=False):
+        """A forecast for agents: pace per week instead of per day, `notes` for the milestone's notes, tasks by path;
+        the burn-up only where asked."""
         out = dict(f, pace_per_week=round1(f["pace"] * 7), pace_needed_per_week=round1(f["pace_needed"] * 7))
+        if out.get("fix") and out["fix"].get("cut_tasks"):
+            out["fix"] = dict(out["fix"], cut_tasks=[paths.get(file, file) for file in out["fix"]["cut_tasks"]])
         for key in ("pace", "pace_needed") + (() if burnup else ("burnup", "start")):
             del out[key]
+        if "reward" in out:
+            out["notes"] = out.pop("reward")
         return out
 
-    def tool_whats_next(self, args):
-        limit, per_project = self.count(args, "limit", 5), self.count(args, "per_project", 2)
-        today, projects, titles = self.engine_run(args)
-        result = analyze(projects, today, limit=limit, per_project=per_project)
-        by_name = {p["path"]: p for p in projects}
-        return {
-            "today": today, "totals": result["totals"],
-            "next": [suggestion_out(r, by_name[r["project"]]) for r in result["next"]],
-            "projects": [{"project": rep["project"]["path"], "title": titles[rep["project"]["path"]],
-                          "health": rep["signals"]["health"], "health_reason": rep["signals"]["health_reason"],
-                          "ready": rep["signals"]["ready"], "overdue": rep["signals"]["overdue"]} for rep in result["projects"]],
-        }
+    @staticmethod
+    def brief(p, t):
+        """The same short form of a task in every part of a review."""
+        return {"path": wpath(t["_project"], t["slug"]), "title": t["title"], "status": t["status"],
+                "priority": t["priority"], "effort": t["effort"], "points": points_of(p, t), "due": t["due"],
+                "milestone": t["milestone"], "started": t["started"]}
 
-    def engine_project_of(self, args, project):
-        """(today, engine project, title) of one project, checked."""
-        self.load_project(project)
-        today, projects, titles = self.engine_run(args)
-        return today, next(q for q in projects if q["path"] == project), titles[project]
+    def suggested_out(self, r, p):
+        return dict(self.brief(p, r["task"]), project=r["project"], score=r["score"], reasons=r["reasons"])
 
-    def tool_review_project(self, args):
-        project = self.arg(args, "project")
+    @staticmethod
+    def task_paths_of(p):
+        """{file: task path} of an engine project's tasks."""
+        return {t["path"]: wpath(t["_project"], t["slug"]) for t in p["tasks"]}
+
+    def insights_out(self, p, s, today):
+        out, paths = [], self.task_paths_of(p)
+        for i in project_insights(p, s, today, limit=100):
+            i = dict(i, tasks=[paths.get(file, file) for file in i["tasks"]])
+            i["motivation"] = i.pop("goal")
+            out.append(i)
+        return out
+
+    def review(self, path, args):
+        today, projects, titles = self.engine_run(args)
+        if not path:
+            limit, per_project = self.count(args, "limit", 5), self.count(args, "per_project", 2)
+            result = analyze(projects, today, limit=limit, per_project=per_project)
+            by_name = {p["path"]: p for p in projects}
+            lines = []
+            for rep in result["projects"]:
+                s, m = rep["signals"], rep["signals"]["motivation"]
+                nxt = s["next_milestone"]
+                lines.append({"path": rep["project"]["path"], "title": titles[rep["project"]["path"]],
+                              "status": rep["project"]["status"], "health": s["health"], "health_reason": s["health_reason"],
+                              "ready": s["ready"], "overdue": s["overdue"], "active": s["active"],
+                              "motivation_importance": s["value"] or None, "motivation_confidence": s["confidence"] or None,
+                              "motivation_reward": s["reward"] or None,
+                              "motivation_score": m["score"] if m else None, "on_track": m["on_track"] if m else None,
+                              "lever": m["lever"] if m else None, "traction": s["traction"], "streak_weeks": s["streak"],
+                              "next_milestone": {k: nxt[k] for k in ("name", "due", "state", "projected", "fit", "days_late",
+                                                                      "points_left")} if nxt else None})
+            return {"today": today, "totals": result["totals"], "projects": lines,
+                    "suggested": [self.suggested_out(r, by_name[r["project"]]) for r in result["next"]]}
         limit = self.count(args, "limit", 10)
-        today, p, title = self.engine_project_of(args, project)
+        p = next(q for q in projects if q["path"] == path)
         s = project_signals(p, today)
         ranked = rank_tasks(p, s, today)
+        m = s["motivation"]
         return {
-            "project": project, "title": title, "today": today, "status": p["status"],
-            "health": s["health"], "health_reason": s["health_reason"],
+            "today": today, "health": s["health"], "health_reason": s["health_reason"],
             "counts": {k: s[k] for k in ("open", "ready", "active", "blocked", "overdue", "done7", "done30", "done_prev30",
                                          "points30", "points_prev30")},
             "last_finished": s["last_finished"] or None,
             "days_since_finished": s["days_since_finished"], "days_since_activity": s["days_since_activity"],
             "pace_per_week": round1(s["pace"] * 7), "traction": s["traction"], "streak_weeks": s["streak"],
-            "weeks": s["weeks"], "efforts": p["model"]["efforts"],
-            "milestones": [self.forecast_out(f, burnup=True) for f in s["milestones"]],
+            "weeks": s["weeks"], "points_this_week": s["weeks"][-1]["points"],
+            "milestones": [self.forecast_out(f, self.task_paths_of(p), burnup=True) for f in s["milestones"]],
             "next_milestone": s["next_milestone"]["name"] if s["next_milestone"] else None,
-            "insights": project_insights(p, s, today, limit=100),
-            "large_without_steps": [task_brief(p, t) for t in s["large_without_steps"]],
-            "stuck": [task_brief(p, t) for t in s["stuck"]],
-            "next": [suggestion_out(r, p) for r in ranked[:limit]],
+            "milestones_reached": [f["name"] for f in s["milestones"] if f["reached"] and days_between(f["reached"], today) < 7],
+            "motivation": dict(m, lever_hint=LEVER_HINTS[m["lever"]]) if m else None,
+            "insights": self.insights_out(p, s, today),
+            "wins": [self.brief(p, t) for t in s["wins"]],
+            "stuck": [self.brief(p, t) for t in s["stuck"]],
+            "large_without_steps": [self.brief(p, t) for t in s["large_without_steps"]],
+            "suggested": [self.suggested_out(r, p) for r in ranked[:limit]],
             "ready_count": len(ranked),
         }
 
-    def tool_goal_review(self, args):
-        project = self.arg(args, "project", False)
-        if project:
-            today, p, title = self.engine_project_of(args, project)
-            chosen, titles = [p], {project: title}
-        else:
-            today, projects, titles = self.engine_run(args)
-            chosen = [p for p in projects if p["status"] not in ("archived", "paused")]
-        out = []
-        for p in chosen:
-            s = project_signals(p, today)
-            goal = goal_review(p, s, today)
-            m = s["motivation"]
-            out.append({
-                "project": p["path"], "title": titles[p["path"]], "status": p["status"],
-                "health": s["health"], "health_reason": s["health_reason"],
-                "value": s["value"] or None, "confidence": s["confidence"] or None, "reward": s["reward"] or None,
-                "motivation": dict(m, lever_hint=LEVER_HINTS[m["lever"]]) if m else None,
-                "traction": s["traction"], "streak_weeks": s["streak"],
-                "points_this_week": s["weeks"][-1]["points"], "points30": s["points30"],
-                "wins": [task_brief(p, t) for t in s["wins"]],
-                "next_milestone": self.forecast_out(s["next_milestone"]) if s["next_milestone"] else None,
-                "milestones_reached": [f["name"] for f in s["milestones"]
-                                       if f["reached"] and days_between(f["reached"], today) < 7],
-                "check_in_due": goal["check_in_due"], "check_in_reasons": goal["reasons"],
-                "goal_insights": [i for i in project_insights(p, s, today, limit=100) if i["goal"]],
-                "last_check_in": s["last_check_in"] or None, "goal_log": goal["log"],
-            })
-        return {"today": today, "projects": out}
+    # -- tasks: create, update, delete --
 
-    # -- actions --
-
-    def readme_of(self, project):
-        """(path, text, revision) of a project README that exists."""
-        self.load_project(project)
-        path = project + "/README.md"
-        try:
-            data, rev = self.workspace.read(path)
-        except FileNotFoundError:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "project %s has no README.md to hold its goal" % project)
-        return path, data.decode("utf-8"), rev
+    TASK_INPUT = ("title",) + TASK_FIELDS + ("labels_add", "labels_remove") + tuple(RELATIONS) + \
+        ("files", "notes", "notes_append", "checklist_set", "checklist_add")
 
     @staticmethod
-    def line_arg(args, key):
-        value = args.get(key)
-        if value is None:
-            return ""
-        if not isinstance(value, str) or "\n" in value or "\r" in value:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a single-line string" % key)
-        return value.strip()
+    def check_notes(key, notes, sections, has_title=True):
+        """Refuse notes that would change how the file reads: a `## heading` of a section that holds fields (it would
+        be read as that field, next to the real one), a code fence left open (it would hide the sections after it),
+        or, in a file without a title (`has_title` false), a `# heading` (it would become the title)."""
+        lines = split_lines(notes)
+        prose = prose_indexes(lines + [""])
+        if len(lines) not in prose:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s opens a code block (``` or ~~~) it does not close" % key)
+        reserved = {s.lower(): s for s in sections}
+        for i in prose:
+            if not has_title and i < len(lines) and re.match(r"^#\s+\S", lines[i]):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "%s may not start a line with \"# \": this task has no title, so it "
+                               "would become one. Set the title first, or use \"## \" or deeper" % key)
+            m = re.match(r"^##\s+(.+?)\s*$", lines[i]) if i < len(lines) else None
+            if m and m.group(1).lower() in reserved:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "%s may not contain the heading \"## %s\": that section holds a "
+                               "field. Set it with %s, or use another heading" % (
+                                   key, reserved[m.group(1).lower()],
+                                   "files" if m.group(1).lower() == "files" else "blocked_by, blocks or related"))
 
-    def tool_set_goal(self, args):
-        project = self.arg(args, "project")
-        path, text, rev = self.readme_of(project)
-        fields, _ = frontmatter(text)
-        note = self.line_arg(args, "note")
-        today = datetime.date.today().isoformat()
-        changes, lines, confirmed = [], [], []
-        for key in ("value", "confidence", "reward"):
-            if key not in args:
-                continue
-            value = args[key]
-            if key == "reward":
-                if value is not None and (not isinstance(value, str) or "\n" in value or "\r" in value):
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "reward must be one line of text, or null to clear it")
-                new = (value or "").strip()
-                old = (fields.get("reward") or "").strip()
+    @staticmethod
+    def checklist_warnings(before, after):
+        """Warnings for what new notes did to the checklist: items left out (counted, so a repeated text counts each
+        time) and items kept with another state (`c: done → open`), matched by text in order."""
+        states = collections.defaultdict(list)
+        for item in after:
+            states[item["text"]].append(item["state"])
+        dropped, moved = [], []
+        for item in before:
+            if states[item["text"]]:
+                now = states[item["text"]].pop(0)
+                if now != item["state"]:
+                    moved.append("%s: %s → %s" % (item["text"], item["state"], now))
             else:
-                if value is not None and (isinstance(value, bool) or value not in (1, 2, 3, 4, 5)):
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a whole number from 1 to 5, or null to clear it" % key)
-                new = "" if value is None else str(value)
-                old = str(scale(fields.get(key)) or "")
-            if new == old:
-                confirmed.append("%s %s" % (key, new or "unset"))
-                continue
-            text = set_field(text, key, new or None)
-            changes.append("%s: %s → %s" % (key, old or "none", new or "none"))
-            lines.append(goal_log_line(today, key, old, new, note))
-        if not lines:
-            if not note and not confirmed:
-                raise ApiError(HTTPStatus.BAD_REQUEST, "give value, confidence, reward or a note (a check-in)")
-            check = "; ".join(filter(None, ["confirmed " + ", ".join(confirmed) if confirmed else "", note]))
-            lines.append(goal_log_line(today, "check-in", note=check))
-            changes.append("check-in: %s" % check)
-        for line in lines:
-            text = append_to_section(text, "Goal log", line)
-        if self.flag(args, "dry_run"):
-            return {"dry_run": True, "project": project, "changes": changes, "log_lines": lines}
-        before = self.snapshot(path)
-        self.workspace.write(path, text.encode("utf-8"), if_match=rev)
-        self.write_event(path, before, False, "set_goal")
-        fields, _ = frontmatter(text)
-        return {"project": project, "path": path, "changes": changes, "log_lines": lines, "value": scale(fields.get("value")),
-                "confidence": scale(fields.get("confidence")), "reward": (fields.get("reward") or "").strip() or None,
-                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-
-    def tool_plan_milestone(self, args):
-        project = self.arg(args, "project")
-        name = self.arg(args, "milestone").strip()
-        path, text, rev = self.readme_of(project)
-        model = self.load_project(project)[0]
-        milestones = [dict(m) for m in model["milestones"]]
-        target = next((m for m in milestones if m["name"] == name), None)
-        if target is None:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "unknown milestone %r; this project's own milestones: %s"
-                           % (name, ", ".join(m["name"] for m in milestones) or "none"))
-        note = self.line_arg(args, "note")
-        dry = self.flag(args, "dry_run")
-        changes, line = [], None
-        if "due" in args:
-            due = self.line_arg(args, "due")
-            if due and not valid_date(due):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "due must be a real date as YYYY-MM-DD, or empty to remove it")
-            if due != target["due"]:
-                line = goal_log_line(datetime.date.today().isoformat(), "%s due" % name, target["due"], due, note)
-                changes.append("%s due: %s → %s" % (name, target["due"] or "none", due or "none"))
-                target["due"] = due
-                text = set_field(text, "milestones", ", ".join("%s (%s)" % (m["name"], m["due"]) if m["due"] else m["name"]
-                                                                for m in milestones))
-                text = append_to_section(text, "Goal log", line)
-        moves = args.get("move_tasks") or []
-        if not isinstance(moves, list) or not all(isinstance(m, str) and m.strip() for m in moves):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "move_tasks must be a list of task paths or slugs")
-        to = self.line_arg(args, "to_milestone")
-        if to == name:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "to_milestone must differ from the milestone")
-        if moves:
-            self.checked_value("milestone", to, model)  # checks the name (empty is fine)
-            _, graph = self.load_graph()
-            tasks = {t["path"]: t for t in graph.get(project, [])}
-            by_slug = {t["slug"]: t for t in tasks.values()}
-            for raw in moves:
-                task = tasks.get(raw.strip()) or by_slug.get(raw.strip())
-                if task is None:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "no task %r in project %s" % (raw, project))
-                if task["milestone"] != name:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s is not in milestone %s" % (task["path"], name))
-                changes.append("%s: milestone %s → %s" % (task["path"], name, to or "none"))
-        if not changes:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "nothing to change: give a new due date or tasks to move")
-        if dry:
-            return {"dry_run": True, "project": project, "changes": changes, "log_lines": [line] if line else []}
-        if line:
-            before = self.snapshot(path)
-            self.workspace.write(path, text.encode("utf-8"), if_match=rev)
-            self.write_event(path, before, False, "plan_milestone")
-        for raw in moves:
-            task = tasks.get(raw.strip()) or by_slug.get(raw.strip())
-            self.tool_update_task({"path": task["path"], "fields": {"milestone": to or None}})
-        out = {"project": project, "path": path, "changes": changes, "log_lines": [line] if line else []}
-        if line:
-            out["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                dropped.append(item["text"])
+        out = []
+        if dropped:
+            out.append("warning: the new notes leave out %d checklist item%s: %s"
+                       % (len(dropped), "" if len(dropped) == 1 else "s", "; ".join(dropped)))
+        if moved:
+            out.append("warning: the new notes change the state of %d checklist item%s: %s"
+                       % (len(moved), "" if len(moved) == 1 else "s", "; ".join(moved)))
         return out
 
-    def tool_split_task(self, args):
-        path = self.arg(args, "path")
-        steps = args.get("steps")
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 12 or not all(isinstance(s, str) and s.strip() and "\n" not in s for s in steps):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "steps must be a list of 1 to 12 one-line strings")
-        project, rest = self.task_project(self.workspace.resolve(path)[1])
-        if not project or not rest.lower().endswith(".md"):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "path must be a task file like <project>/tasks/<name>.md")
-        self.load_project(project)
-        data, current = self.workspace.read(path)
+    def apply_task_fields(self, text, fields, model, task):
+        """(text, changes): `text` with `fields` written the way update_task writes them. Every value is checked first.
+        `task` is the task (its _project and path), or a stand-in for one being created."""
+        if not isinstance(fields, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object")
+        unknown = [k for k in fields if k not in self.TASK_INPUT]
+        if unknown:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "cannot set %s; fields: %s" % (", ".join(unknown), ", ".join(self.TASK_INPUT)),
+                           code="unknown_value", allowed=list(self.TASK_INPUT))
+        if "labels_add" in fields or "labels_remove" in fields:
+            if "labels" in fields:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "give labels, or labels_add and labels_remove, not both")
+            current = split_list(frontmatter(text)[0].get("labels"))
+            add = self.name_list("labels_add", fields.get("labels_add"))
+            remove = self.name_list("labels_remove", fields.get("labels_remove"))
+            fields = dict({k: v for k, v in fields.items() if k not in ("labels_add", "labels_remove")},
+                          labels=[x for x in current if x not in remove] + [x for x in add if x not in current and x not in remove])
+        notes = None
+        if "notes" in fields or "notes_append" in fields:
+            for key in ("notes", "notes_append"):
+                if key in fields and not isinstance(fields[key], str):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be text" % key)
+            if "notes" in fields and "checklist_set" in fields:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "notes replaces the checklist too: give notes, or checklist_set, not both")
+            fm_fields, body = frontmatter(text)
+            body_lines = split_lines(body)
+            has_title = "title" in fm_fields or any(re.match(r"^#\s+\S", body_lines[i]) for i in prose_indexes(body_lines))
+            for key in ("notes", "notes_append"):
+                if key in fields:
+                    self.check_notes(key, fields[key], TASK_SECTIONS, has_title)
+            notes = fields["notes"] if "notes" in fields else notes_of(text, TASK_SECTIONS)
+            if fields.get("notes_append", "").strip():
+                notes = "%s\n\n%s" % (notes.strip(), fields["notes_append"].strip()) if notes.strip() else fields["notes_append"]
+        title = None
+        if "title" in fields:
+            title = self.line_value("title", fields["title"])
+            if not title:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "title must not be empty")
+        checked = {k: self.checked_value(k, fields[k], model) for k in TASK_FIELDS if k in fields}
+        relations = {}
+        if any(k in fields for k in RELATIONS):
+            _, graph = self.load_graph()
+            task = self.find_task(graph, task["path"]) or task
+            for kind in RELATIONS:
+                if kind in fields:
+                    relations[kind] = self.checked_relation(kind, fields[kind], task, graph)
+            final = {kind: relations[kind] if kind in relations else task["_own"].get(kind, []) for kind in RELATIONS}
+            self.check_no_cycle(task, {k: v or [] for k, v in final.items()}, graph)
+        files = self.checked_links(fields["files"]) if "files" in fields else None
+        items = checklist_items(text)
+        states = {}
+        for item in fields.get("checklist_set") or []:
+            index, state = (item.get("index"), item.get("state")) if isinstance(item, dict) else (None, None)
+            if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= len(items) or state not in CHECK_MARKS:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "checklist_set takes {index, state}: index from 1 to %d (read_task "
+                               "lists them), state one of %s" % (len(items), ", ".join(CHECK_MARKS)))
+            states[index] = state
+        adds = []
+        for item in fields.get("checklist_add") or []:
+            line, state = (item, "open") if isinstance(item, str) else (item.get("text"), item.get("state") or "open") \
+                if isinstance(item, dict) else (None, None)
+            if not isinstance(line, str) or not line.strip() or "\n" in line or state not in CHECK_MARKS:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "checklist_add takes one-line texts, or {text, state} with state one "
+                               "of %s" % ", ".join(CHECK_MARKS))
+            adds.append((" ".join(line.split()), state))
+        if len(adds) > 30:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "checklist_add takes at most 30 items at once")
+        # A status change also sets or clears `started` and `finished`, unless the caller gives them.
+        old_fields = frontmatter(text)[0]
+        old_status = old_fields.get("status") or model["initial"]
+        if "status" in checked and checked["status"] != old_status:
+            for key, value in status_dates(model, old_fields, old_status, checked["status"], datetime.date.today().isoformat()).items():
+                checked.setdefault(key, value)
+        changes = []
+        if notes is not None:
+            before = checklist_items(text)
+            text = set_notes(text, notes, TASK_SECTIONS)
+            changes.append("notes: %s" % ("appended" if "notes" not in fields else "replaced"))
+            changes += self.checklist_warnings(before, checklist_items(text))
+            items = checklist_items(text)
+        if title is not None:
+            text = set_title(text, title)
+            changes.append("title: %s" % title)
+        for key in TASK_FIELDS:  # a fixed order, whatever order the caller used
+            if key in checked:
+                text = set_field(text, key, checked[key])
+                changes.append("%s: %s" % (key, "cleared" if checked[key] is None else checked[key]))
+        for kind, names in relations.items():
+            key = RELATIONS[kind]
+            if key not in frontmatter(text)[0] and section_items(text, section_heading(key)):
+                text = set_section_items(text, section_heading(key), names or [])  # a relation kept as a list stays there
+            else:
+                text = set_field(text, key, ", ".join(names) if names else None)
+            changes.append("%s: %s" % (kind, ", ".join(names) if names else "cleared"))
+        if files is not None:
+            text = set_files(text, files)
+            changes.append("files: %s" % (", ".join(f["href"] for f in files) or "cleared"))
+        if states:
+            text = set_check_states(text, states)
+            changes += ["checklist %d (%s): %s" % (i, items[i - 1]["text"], s) for i, s in sorted(states.items())]
+        if adds:
+            text = add_check_items(text, adds)
+            changes += ["checklist add (%s): %s" % (s, line) for line, s in adds]
+        return text, changes
+
+    def tool_create_task(self, args):
+        project = self.clean_path(args.get("project"), "project")
+        if project not in self.found():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "no such project: %s. The root holds tasks only when it has a tasks/ "
+                           "folder or its README lists tasks" % (project or '""'))
+        title = self.line_arg(args, "title")
+        if not title:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "title must not be empty")
+        single = args.get("single_file", True)
+        if not isinstance(single, bool):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "single_file must be true or false")
+        fields = args.get("fields", {})
+        if not isinstance(fields, dict) or "title" in fields or "checklist_set" in fields:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object of task fields (the title is given as title)")
+        model, readme = self.load_project(project)
+        base = slugify(title)
+        slug, n = base, 2
+
+        def taken(name):  # tasks/NAME.md and tasks/NAME/ would be the same task name
+            return any(os.path.exists(self.workspace.resolve(wpath(project, "tasks", name + ext))[0]) for ext in (".md", ""))
+
+        while taken(slug):
+            slug = "%s-%d" % (base, n)
+            n += 1
+        path = wpath(project, "tasks", slug + ".md" if single else slug + "/README.md")
+        # New tasks start with "normal" when the project lists it, else with no priority.
+        head = ["---", "status: %s" % model["initial"]]
+        if "normal" in model["priorities"]:
+            head.append("priority: normal")
+        text = "\n".join(head + ["created: %s" % datetime.date.today().isoformat(), "---", "", "# %s" % title, "", ""])
+        stand_in = {"_project": project, "path": path, "slug": slug, "title": title, "_own": {k: [] for k in RELATIONS}}
+        text, changes = self.apply_task_fields(text, fields, model, stand_in)
+        href = "./" + (path[len(project) + 1:] if project else path)
+        readme_path = wpath(project, "README.md")
+        if readme:
+            listed = add_list_link(readme, "tasks", "Tasks", href, title)
+        else:
+            listed = "\n".join(["# %s" % self.project_title(project, ""), "", "## Tasks", "",
+                                "- [%s](%s)" % (re.sub(r"[\[\]]", "", title), href), ""])
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "path": wpath(project, slug), "file": path, "changes": changes, "content": text,
+                    "diffs": [self.diff_entry(path, text), self.diff_entry(readme_path, listed)]}
+        self.workspace.make_dir(wpath(project, "tasks"))
+        if not single:
+            self.workspace.make_dir(wpath(project, "tasks", slug))
+        self.workspace.write(path, text.encode("utf-8"), if_none_match="*")
+        if readme:
+            _, readme_rev = self.workspace.read(readme_path)
+            self.workspace.write(readme_path, listed.encode("utf-8"), if_match=readme_rev)
+        else:
+            self.workspace.write(readme_path, listed.encode("utf-8"), if_none_match="*")
+        created = self.task_out(self.find_task(self.load_graph()[1], path))
+        emit_mcp_event("task.created", created)
+        return dict(created, changes=changes)
+
+    def tool_update_task(self, args):
+        project, file, slug = self.resolve_task(args.get("path"))
+        fields = args.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object with at least one of: %s" % ", ".join(self.TASK_INPUT))
+        model, _ = self.load_project(project)
+        data, current = self.workspace.read(file)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ApiError(HTTPStatus.CONFLICT, "not a UTF-8 text file")
         wanted = self.arg(args, "revision", False)
         if wanted and wanted != current:
             raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
-        text = data.decode("utf-8")
-        eol = eol_of(text)
-        lines = split_lines(text)
-        items = ["- [ ] %s" % " ".join(s.split()) for s in steps]
-        last = max((i for i in prose_indexes(lines) if CHECK_RE.match(lines[i])), default=-1)
-        if last >= 0:
-            lines[last + 1:last + 1] = items
-        else:
-            while lines and lines[-1] == "":
-                lines.pop()
-            lines += [""] + items + [""]
+        stand_in = {"_project": project, "path": file, "slug": slug, "title": "", "_own": {k: [] for k in RELATIONS}}
+        new, changes = self.apply_task_fields(text, fields, model, stand_in)
         if self.flag(args, "dry_run"):
-            return {"dry_run": True, "path": path, "changes": ["add step: %s" % s for s in items]}
-        before = self.snapshot(path)
-        _, rev = self.workspace.write(path, eol.join(lines).encode("utf-8"), if_match=current)
-        self.write_event(path, before, False, "split_task")
-        progress = checklist_progress(eol.join(lines))
-        return {"path": path, "changes": ["add step: %s" % s for s in items], "progress": progress, "revision": rev,
-                "sha256": hashlib.sha256(eol.join(lines).encode("utf-8")).hexdigest()}
+            return {"dry_run": True, "path": wpath(project, slug), "file": file, "changes": changes,
+                    "diffs": [self.diff_entry(file, new, text)]}
+        if new != text:
+            self.workspace.write(file, new.encode("utf-8"), if_match=current)
+        updated = self.task_out(self.find_task(self.load_graph()[1], file))
+        emit_mcp_event("task.updated", dict(updated, changed=sorted(fields)))
+        return dict(updated, changes=changes)
+
+    def tree_files(self, rel):
+        """Every file below a folder, as workspace paths."""
+        full, rel = self.workspace.resolve(rel)
+        out = []
+        for folder, dirs, files in os.walk(full):
+            dirs.sort()
+            base = self.workspace.rel_of(folder)
+            out += [wpath(base, name) for name in sorted(files)]
+        return out
+
+    def tool_delete_task(self, args):
+        project, file, slug = self.resolve_task(args.get("path"))
+        _, current = self.workspace.read(file)
+        wanted = self.arg(args, "revision", False)
+        if wanted and wanted != current:
+            raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
+        in_folder = file.lower().endswith("/readme.md")
+        folder = file.rpartition("/")[0] if in_folder else None
+        attached = wpath(project, "files", slug)
+        attached = attached if not in_folder and os.path.isdir(self.workspace.resolve(attached)[0]) else None
+        files = (self.tree_files(folder) if folder else [file]) + (self.tree_files(attached) if attached else [])
+        task = self.find_task(self.load_graph()[1], file)
+        referenced = sorted({wpath(r["project"], r["slug"]) for kind in RELATIONS for r in (task[kind] if task else [])
+                             if not r["declared_here"]})
+        readme_path, readme, readme_rev = self.readme(project)
+        unlisted = unlist_task(readme, project, file) if readme else readme
+        out = {"path": wpath(project, slug), "files": files, "unlisted": unlisted != readme, "referenced_by": referenced}
+        if self.flag(args, "dry_run"):
+            return dict(out, dry_run=True, diffs=[self.diff_entry(readme_path, unlisted)] if unlisted != readme else [])
+        stamp = trash_stamp()
+        out["trash"] = [self.workspace.trash(folder or file, stamp)]
+        if attached:
+            out["trash"].append(self.workspace.trash(attached, stamp))
+        if unlisted != readme:
+            self.workspace.write(readme_path, unlisted.encode("utf-8"), if_match=readme_rev)
+        emit_mcp_event("task.deleted", {"path": out["path"], "file": file, "project": project,
+                                        "title": task["title"] if task else slug})
+        return dict(out, deleted=True)
+
+    # -- projects: create, update, delete --
+
+    PROJECT_INPUT = tuple(_PROJECT_FIELDS)
+    STATUS_KEYS = {"task_statuses_open": "task-statuses-open", "task_statuses_closed": "task-statuses-closed"}
+    LIST_KEYS = {"task_priorities": "task-priorities", "task_labels": "task-labels"}
+    MOTIVATION_KEYS = {"motivation_importance": "value", "motivation_confidence": "confidence", "motivation_reward": "reward"}
+
+    def plan_entries(self, key, value):
+        """Milestones or epics as given (`MVP (2026-12-01): notes`, or {name, due, notes}), checked: [{name, due, notes}].
+        notes is None where none are given: the ones the file has are kept."""
+        if value is None or value == "":
+            return []
+        if not isinstance(value, list):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a list" % key)
+        out = []
+        for item in value:
+            if isinstance(item, str):  # `MVP (2026-12-01): notes`; without notes the file's are kept
+                entry = list_entry(item) or {}
+                entry["notes"] = entry.get("notes") or None
+            elif isinstance(item, dict):  # notes left out are kept, "" clears them
+                entry = {"name": item.get("name"), "due": item.get("due") or "", "notes": item.get("notes")}
+            else:
+                entry = {}
+            name, due, notes = entry.get("name"), entry.get("due", ""), entry.get("notes")
+            if not isinstance(name, str) or not name.strip() or re.search(r"[,:()\n\r]", name):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "each of %s needs a name without commas, colons or brackets" % key)
+            if key == "epics" and due:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "epics have no dates; milestones do")
+            if not isinstance(due, str) or (due and not valid_date(due)):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "%s: due must be a real date as YYYY-MM-DD" % name)
+            name, notes = " ".join(name.split()), None if notes is None else self.line_value("notes", notes)
+            if any(e["name"] == name for e in out):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "%s lists %s twice" % (key, name))
+            out.append({"name": name, "due": due, "notes": notes})
+        return out
+
+    def edited_entries(self, key, model, sets, removes):
+        """The milestones or epics after `<key>_set` (change or add named items; only what is given changes) and
+        `<key>_remove` (take items off), the others kept as they are. Notes None: the file's are kept."""
+        entries = [{"name": i["name"], "due": i.get("due", ""), "notes": None} for i in model[key]]
+        names = [e["name"] for e in entries]
+        removed = self.name_list(key + "_remove", removes)
+        unknown = [n for n in removed if n not in names]
+        if unknown:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s_remove: not in the list: %s" % (key, ", ".join(unknown)),
+                           code="unknown_value", allowed=names)
+        entries = [e for e in entries if e["name"] not in removed]
+        if sets is not None and not isinstance(sets, list):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s_set must be a list" % key)
+        for item in sets or []:
+            e = self.plan_entries(key, [item])[0]
+            has_due = "due" in item if isinstance(item, dict) else bool(e["due"])
+            same = next((x for x in entries if x["name"] == e["name"]), None)
+            if same is None:
+                entries.append(e)
+                continue
+            if has_due:
+                same["due"] = e["due"]
+            if e["notes"] is not None:
+                same["notes"] = e["notes"]
+        return entries
+
+    def effort_entries(self, value):
+        """Effort sizes as given (`M=3`, `3` or {name, points}), checked: "S=1, M=3" ready to write, or None."""
+        if value is None or value == "" or value == []:
+            return None
+        if not isinstance(value, list):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "task_efforts must be a list")
+        out, names = [], set()
+        for item in value:
+            if isinstance(item, dict):
+                name, points = item.get("name"), item.get("points")
+            elif isinstance(item, str):
+                m = re.match(r"^\s*(.+?)\s*=\s*(\d+)\s*$", item)
+                name, points = (m.group(1), int(m.group(2))) if m else (item.strip(), int(item) if item.strip().isdigit() else None)
+            else:
+                name, points = None, None
+            if not isinstance(name, str) or not name.strip() or re.search(r"[,=\n\r]", name) or name in names:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "each effort size needs its own name, without commas or =")
+            if isinstance(points, bool) or not isinstance(points, int) or not MIN_POINTS <= points <= MAX_POINTS:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "effort %s: points must be a whole number from %d to %d"
+                               % (name, MIN_POINTS, MAX_POINTS))
+            names.add(name)
+            out.append(name if name == str(points) else "%s=%d" % (name, points))
+        return ", ".join(out)
+
+    def apply_project_fields(self, text, fields, model, path):
+        """(text, changes, other READMEs to write {path: (text, revision)}): a project README with
+        `fields` written the way update_project writes them. Every value is checked first."""
+        if not isinstance(fields, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object")
+        unknown = [k for k in fields if k not in self.PROJECT_INPUT]
+        if unknown:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "cannot set %s; fields: %s. Use write_file for the notes."
+                           % (", ".join(unknown), ", ".join(self.PROJECT_INPUT)), code="unknown_value", allowed=list(self.PROJECT_INPUT))
+        v = {}
+        if "title" in fields:
+            v["title"] = self.line_value("title", fields["title"])
+            if not v["title"]:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "title must not be empty")
+        if "status" in fields:
+            v["status"] = self.line_value("status", fields["status"])
+            if v["status"] and v["status"] not in PROJECT_STATUSES:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "status must be one of %s" % ", ".join(PROJECT_STATUSES))
+        if "created" in fields:
+            v["created"] = self.line_value("created", fields["created"])
+            if v["created"] and not valid_date(v["created"]):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "created must be a real date as YYYY-MM-DD")
+        for key in list(self.STATUS_KEYS) + list(self.LIST_KEYS):
+            if key in fields:
+                v[key] = self.name_list(key, fields[key])
+        warnings = []
+        if any(k in v for k in self.STATUS_KEYS):
+            now = status_lists(model)
+            open_ = v.get("task_statuses_open", now["open"]) or list(OPEN_STATUSES)
+            closed = v.get("task_statuses_closed", now["closed"]) or list(CLOSED_STATUSES)
+            both = [s for s in open_ if s in closed]
+            if both:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "a status cannot be both open and closed: %s" % ", ".join(both))
+            used = sorted({t["status"] for t in (self.load_tasks(path, model) if path else [])} - set(open_) - set(closed))
+            if used:
+                warnings.append("tasks still use %s, which neither list has: they count as in the first open status "
+                                "until moved" % ", ".join(used))
+        if "task_efforts" in fields:
+            v["task_efforts"] = self.effort_entries(fields["task_efforts"])
+        for key in ("milestones", "epics"):
+            if key in fields:
+                v[key] = self.plan_entries(key, fields[key])
+            if key + "_set" in fields or key + "_remove" in fields:
+                if key in fields:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "give %s, or %s_set and %s_remove, not both" % (key, key, key))
+                v[key] = self.edited_entries(key, model, fields.get(key + "_set"), fields.get(key + "_remove"))
+        # The lists replace the old ones: say which dropped names tasks still use (here or in sub-projects).
+        for key, field in (("milestones", "milestone"), ("epics", "epic")):
+            gone = [i["name"] for i in model[key] if key in v and i["name"] not in {e["name"] for e in v[key]}]
+            if gone and path in self.found():
+                models, graph = self.load_graph()
+                for name in gone:
+                    users = [t for t in graph.get(path, []) if t[field] == name]
+                    users += self.rolled_up_tasks(models, graph, path, field, name)
+                    if users:
+                        warnings.append("%s %r is no longer listed, but %s still %s it: %s. Move them with update_task "
+                                        "or keep it in the list" % (field, name, plural(len(users), "task"),
+                                                                    "uses" if len(users) == 1 else "use",
+                                                                    ", ".join(self.task_ref(t) for t in users)))
+        for key, internal in self.MOTIVATION_KEYS.items():
+            if key not in fields:
+                continue
+            value = fields[key]
+            if internal == "reward":
+                if value is not None and (not isinstance(value, str) or "\n" in value or "\r" in value):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "motivation_reward must be one line of text, or null to clear it")
+                v[key] = " ".join((value or "").split())
+            else:
+                if value is not None and (isinstance(value, bool) or value not in (1, 2, 3, 4, 5)):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "%s must be a whole number from 1 to 5, or null to clear it" % key)
+                v[key] = "" if value is None else str(value)
+        if "files" in fields:
+            v["files"] = self.checked_links(fields["files"])
+
+        changes = []
+        if "title" in v:
+            text = set_title(text, v["title"])
+            changes.append("title: %s" % v["title"])
+        for key in ("status", "created"):
+            if key in v:
+                text = set_field(text, key, v[key] or None)
+                changes.append("%s: %s" % (key, v[key] or "cleared"))
+        for key, file_key in dict(self.STATUS_KEYS, **self.LIST_KEYS).items():
+            if key in v:
+                text = set_field(text, file_key, ", ".join(v[key]) or None)
+                changes.append("%s: %s" % (key, ", ".join(v[key]) or "default"))
+        if "task_efforts" in v:
+            text = set_field(text, "task-efforts", v["task_efforts"])
+            changes.append("task_efforts: %s" % (v["task_efforts"] or "default"))
+        for key, heading in (("milestones", "Milestones"), ("epics", "Epics")):
+            if key not in v:
+                continue
+            kept = milestone_rewards(text, heading)
+            entries = [dict(e, notes=kept.get(e["name"], "") if e["notes"] is None else e["notes"]) for e in v[key]]
+
+            def item(e, dated):
+                return e["name"] + (" (%s)" % e["due"] if dated and e["due"] else "") + (": %s" % e["notes"] if e["notes"] else "")
+            in_section = key not in frontmatter(text)[0] and section_range(split_lines(text), heading) is not None
+            if in_section:
+                text = set_section_items(text, heading, [item(e, True) for e in entries])
+            else:
+                text = set_field(text, key, ", ".join(item(dict(e, notes=""), True) for e in entries) or None)
+                with_notes = [item(dict(e, due=""), False) for e in entries if e["notes"]]
+                if with_notes or section_range(split_lines(text), heading) is not None:
+                    text = set_section_items(text, heading, with_notes)
+            changes.append("%s: %s" % (key, ", ".join(item(e, True) for e in entries) or "none"))
+        now = motivation_of(text)
+        for key, internal in self.MOTIVATION_KEYS.items():
+            if key not in v:
+                continue
+            new, old = v[key], (now[internal] or "") if internal == "reward" else str(now[internal] or "")
+            if new == old:
+                continue
+            file_key, sub = MOTIVATION[internal]
+            in_section = set_subsection_value(text, "Motivation", sub, new or None) \
+                if file_key not in frontmatter(text)[0] else None
+            text = in_section if in_section is not None else set_field(text, file_key, new or None)
+            changes.append("%s: %s → %s" % (key, old or "none", new or "none"))
+        if "files" in v:
+            text = set_files(text, v["files"])
+            changes.append("files: %s" % (", ".join(f["href"] for f in v["files"]) or "cleared"))
+        others = {}
+        if "projects" in fields:
+            text, others, moved = self.relist_projects(path, text, self.name_list("projects", fields["projects"]))
+            changes += moved
+        return text, changes + ["warning: %s" % w for w in warnings], others
+
+    def relist_projects(self, path, text, wanted):
+        """(text, other READMEs {path: (text, revision)}, changes): README `text` of project `path` listing exactly the
+        projects `wanted`. One it did not list is taken off the list of any other project that listed it; one it drops
+        that sits in a nested folder is listed at the root, so it is still found."""
+        found = self.found()
+        bad = [w for w in wanted if w not in found]
+        if bad:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "not projects: %s. Create one with create_project first" % ", ".join(bad))
+        above, up = set(), path
+        while up:
+            above.add(up)
+            up = found.get(up, "")
+        loops = [w for w in wanted if w in above]
+        if loops:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "%s cannot be listed below %s: it is the project itself or above it"
+                           % (", ".join(loops), path or "the root"))
+        listed = listed_folders(path, text)
+        add = [w for w in wanted if w not in listed]
+        drop = [l for l in listed if l not in wanted and l in found]
+        changes = []
+        if drop:
+            text = unlist_projects(text, path, set(drop))
+            changes.append("projects: took off %s" % ", ".join(drop))
+        for w in add:
+            text = add_list_link(text, "projects", "Projects", folder_href(path, w), self.project_title(w, self.readme(w)[1]))
+            changes.append("projects: listed %s" % w)
+        others = {}
+
+        def other(owner):
+            rel, t, rev = self.readme(owner)
+            return others.setdefault(rel, {"owner": owner, "text": t, "rev": rev, "was": t})
+
+        for owner in [""] + list(found):
+            if owner == path or not add:
+                continue
+            entry = other(owner)
+            entry["text"] = unlist_projects(entry["text"], owner, set(add))
+            if entry["text"] != entry["was"]:
+                changes.append("%s: took off %s" % (owner or "workspace root", ", ".join(a for a in add if a in listed_folders(owner, entry["was"]))))
+        for d in drop:
+            if "/" not in d and os.path.isdir(os.path.join(self.workspace.root, d, "tasks")):
+                continue  # a top-level folder with a tasks/ folder is a project anyway
+            if not path:
+                changes.append("warning: %s is no longer listed anywhere, so it is no longer a project" % d)
+                continue
+            root = other("")
+            if d not in listed_folders("", root["text"]):
+                root["text"] = add_list_link(root["text"] or "# Taski\n", "projects", "Projects", folder_href("", d),
+                                             self.project_title(d, self.readme(d)[1]))
+                changes.append("workspace root: listed %s, so it stays a project" % d)
+        return text, {rel: (e["text"], e["rev"]) for rel, e in others.items() if e["text"] != e["was"]}, changes
+
+    def diff_entry(self, path, new, old=None):
+        """A dry run's preview of one file: {file, revision, diff}. `revision` is the file's current one (pass it to
+        make the write fail if the file changes meanwhile), None for a new file; `diff` is a unified diff."""
+        try:
+            data, rev = self.workspace.read(path)
+            current = data.decode("utf-8")
+        except (FileNotFoundError, UnicodeDecodeError, ApiError):
+            current, rev = "", None
+        before = current if old is None else old
+        diff = "".join(difflib.unified_diff(before.splitlines(True), new.splitlines(True),
+                                            "a/" + path if rev else "/dev/null", "b/" + path))
+        return {"file": path, "revision": rev, "diff": diff}
+
+    def write_readmes(self, writes):
+        for rel, (text, rev) in writes.items():
+            self.workspace.write(rel, text.encode("utf-8"), if_match=rev, if_none_match=None if rev else "*")
+
+    def tool_update_project(self, args):
+        path = self.clean_path(args.get("path"))
+        self.check_project(path)
+        fields = args.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object with at least one of: %s" % ", ".join(self.PROJECT_INPUT))
+        rel, text, rev = self.readme(path)
+        wanted = self.arg(args, "revision", False)
+        if wanted and wanted != rev:
+            raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
+        model = self.load_project(path)[0] if path else project_model(frontmatter(text)[0], text)
+        base = text or "# %s\n" % self.project_title(path, "")
+        new, changes, others = self.apply_project_fields(base, fields, model, path)
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "path": path, "changes": changes, "also_writes": sorted(others),
+                    "diffs": ([self.diff_entry(rel, new, text)] if new != text else [])
+                    + [self.diff_entry(other, other_text) for other, (other_text, _) in sorted(others.items())]}
+        if new != text:
+            self.write_readmes({rel: (new, rev)})
+        self.write_readmes(others)
+        self._found = None
+        return dict(self.tool_read_project({"path": path}), changes=changes)
+
+    def tool_create_project(self, args):
+        path = self.clean_path(args.get("path"))
+        if not path:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "path must be the new project's folder, like homelab/backups")
+        full, path = self.workspace.resolve(path)
+        if "tasks" in path.split("/"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "a project folder cannot be inside a tasks/ folder")
+        if path in self.found() or os.path.exists(os.path.join(full, "README.md")):
+            raise ApiError(HTTPStatus.CONFLICT, "%s already exists; change it with update_project" % path)
+        title = self.line_arg(args, "title")
+        if not title:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "title must not be empty")
+        fields = args.get("fields", {})
+        if not isinstance(fields, dict) or "projects" in fields:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "fields must be an object of project fields; list sub-projects with "
+                           "update_project once the project exists")
+        text = "---\ncreated: %s\n---\n\n# %s\n\n## Tasks\n" % (datetime.date.today().isoformat(), title)
+        if fields:
+            text, changes, _ = self.apply_project_fields(text, fields, project_model({}), path)
+        else:
+            changes = []
+        parent = max((p for p in self.found() if path.startswith(p + "/")), key=len, default="")
+        parent_rel, parent_text, parent_rev = self.readme(parent)
+        listing = add_list_link(parent_text or "# %s\n" % self.project_title(parent, ""), "projects",
+                                "Projects", folder_href(parent, path), title)
+        if self.flag(args, "dry_run"):
+            return {"dry_run": True, "path": path, "parent": parent, "content": text,
+                    "changes": ["create %s/README.md" % path, "list it in %s" % parent_rel] + changes,
+                    "diffs": [self.diff_entry(path + "/README.md", text), self.diff_entry(parent_rel, listing)]}
+        self.workspace.make_dir(path + "/tasks")
+        self.workspace.write(path + "/README.md", text.encode("utf-8"), if_none_match="*")
+        self.write_readmes({parent_rel: (listing, parent_rev)})
+        self._found = None
+        return dict(self.tool_read_project({"path": path}), changes=changes)
+
+    def tool_delete_project(self, args):
+        path = self.clean_path(args.get("path"))
+        if not path:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "the workspace root cannot be deleted")
+        self.check_project(path)
+        found = self.found()
+        children = [n for n, p in found.items() if p == path or (n != path and n.startswith(path + "/"))]
+        if children:
+            raise ApiError(HTTPStatus.CONFLICT, "%s still has projects below it or inside its folder: %s. Delete or move "
+                           "them first (update_project with projects)" % (path, ", ".join(children)))
+        files = self.tree_files(path)
+        graph = self.load_graph()[1]
+        referenced = sorted({wpath(r["project"], r["slug"]) for t in graph.get(path, []) for kind in RELATIONS
+                             for r in t[kind] if not r["declared_here"] and r["project"] != path})
+        writes = {}
+        for owner in [""] + [p for p in found if p != path]:
+            rel, text, rev = self.readme(owner)
+            new = unlist_projects(text, owner, {path})
+            if new != text:
+                writes[rel] = (new, rev)
+        out = {"path": path, "files": files, "unlisted_from": sorted(writes), "referenced_by": referenced}
+        if self.flag(args, "dry_run"):
+            return dict(out, dry_run=True, diffs=[self.diff_entry(rel, new) for rel, (new, _) in sorted(writes.items())])
+        out["trash"] = self.workspace.trash(path, trash_stamp())
+        self.write_readmes(writes)
+        self._found = None
+        return dict(out, deleted=True)
 
     @staticmethod
     def flag(args, key):
@@ -3176,12 +4148,12 @@ class McpServer:
             project, rest = self.task_project(self.workspace.resolve(path)[1])
             parts = rest.split("/")
             is_task = parts[-1].lower().endswith(".md") and (len(parts) == 1 or (len(parts) == 2 and parts[-1].lower() == "readme.md"))
-            if not project or not is_task:
+            if project is None or not is_task:
                 return
             model, _ = self.load_project(project)
             data, rev = self.workspace.read(path)
             text = data.decode("utf-8")
-            payload = dict(self.public(self.task_summary(path, text, rev, model, project)), project=project, via=via)
+            payload = dict(self.task_out(self.task_summary(path, text, rev, model, project)), via=via)
             if created or before is None:
                 emit_mcp_event("task.created", payload)
                 return
@@ -3227,8 +4199,12 @@ class McpServer:
         return "ok"
 
     def tool_delete_file(self, args):
-        self.workspace.delete(self.arg(args, "path"), self.arg(args, "revision", False))
-        return "ok"
+        path = self.arg(args, "path")
+        _, current = self.workspace.read(path)
+        wanted = self.arg(args, "revision", False)
+        if wanted and wanted != current:
+            raise ApiError(HTTPStatus.PRECONDITION_FAILED, "file changed since it was read")
+        return {"path": path, "trash": self.workspace.trash(path, trash_stamp())}
 
 
 def serve_stdio(mcp, stdin=None, stdout=None):
@@ -3262,7 +4238,8 @@ def make_server(root, host="127.0.0.1", port=8000, quiet=False, projects=None, a
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Serve Taski with read/write access to a local Markdown workspace.")
-    parser.add_argument("--root", default=os.path.join(APP_DIR, "taski-demo"), help="workspace folder (default: ./taski-demo)")
+    parser.add_argument("--root", default=os.path.join(APP_DIR, "taski-demo"),
+                        help="workspace folder, or any project's folder (default: ./taski-demo)")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--project", action="append", metavar="NAME",

@@ -86,14 +86,14 @@ function summaryStrip(s) {
     h('div.stat', { title: title || null }, h('span.label', null, label), h('span.value', null, value));
   return h('div.goal-strip', null,
     h('div.stats', null,
-      stat('Value', dots(s.value, 'Value'), 'How much the result matters (Settings › Goal)'),
-      stat('Confidence', dots(s.confidence, 'Confidence'), 'How sure you are to reach it (Settings › Goal)'),
+      stat('Importance', dots(s.value, 'Importance'), 'How much the result matters (Settings › Motivation)'),
+      stat('Confidence', dots(s.confidence, 'Confidence'), 'How sure you are to reach it (Settings › Motivation)'),
       stat('Last finished', since, s.lastFinished ? `Last task finished ${s.lastFinished}` : 'No task finished yet'),
       stat('Done · 30 days', [String(s.done30), s.donePrev30 !== s.done30 ? h('span.muted', null, ` (was ${s.donePrev30})`) : null],
         `${s.done30} finished in the last 30 days, ${s.donePrev30} in the 30 before`),
       stat('Points · 30 days', String(s.points30), 'Effort points finished in the last 30 days; unsized tasks count as the middle size')),
     h('div.goal-foot', null,
-      s.reward ? h('span.reward', null, h('span.label', null, 'Reward '), s.reward) : h('span.muted', null, 'No reward written yet (Settings › Goal).'),
+      s.reward ? h('span.reward', null, h('span.label', null, 'Reward '), s.reward) : h('span.muted', null, 'No reward written yet (Settings › Motivation).'),
       h('span.bars-wrap', null, weekBars(s.weeks), h('span.muted.small', null, 'finished per week'))));
 }
 
@@ -103,13 +103,10 @@ const TREND_LABELS = { up: '↑ up', flat: '→ steady', down: '↓ down', none:
 
 /**
  * The goal panel: motivation M = (E × V) / (1 + Γ × D) with each factor as a bar and the weakest one marked as the
- * lever, traction and streak, whether a goal check-in is due (and why), and the latest goal log entries.
- * `checkIn` is the check-in form (views.js draws it, since it writes), or null when the workspace is read-only.
+ * lever, traction and streak.
  * @param {import('../motivation.js').Signals} s
- * @param {import('../motivation.js').GoalReview} goal
- * @param {{checkIn: HTMLElement | null, reasonTitles: Map<string, string>}} opts
  */
-function goalPanel(s, goal, { checkIn, reasonTitles }) {
+function goalPanel(s) {
   const m = s.motivation;
   const next = s.nextMilestone;
   const bar = (/** @type {keyof typeof LEVER_LABELS} */ key, /** @type {number} */ level, /** @type {string} */ value, /** @type {string} */ note) =>
@@ -118,27 +115,19 @@ function goalPanel(s, goal, { checkIn, reasonTitles }) {
       h('span.meter', null, h('span.fill', { style: `width:${Math.round(Math.max(0, Math.min(1, level)) * 100)}%` })),
       h('span.value', null, value), h('span.muted.small', null, note));
   const factors = m ? h('div.factors', null,
-    bar('expectancy', m.expectancy, `E ${m.expectancy}`, `confidence ${s.confidence || '3 (not set)'} of 5${m.evidence < 1 ? `, × ${m.evidence} for the pace` : ''}`),
-    bar('value', m.value, `V ${m.value}`, `value ${s.value || '3 (not set)'} of 5${s.reward ? ', reward written' : ''}`),
+    bar('expectancy', m.expectancy, `E ${m.expectancy}`, `confidence ${s.confidence || '3 (not set)'} of 5${m.onTrack ? `, pace says ${m.onTrack} of 5${s.confidence && Math.abs(s.confidence - m.onTrack) >= 2 ? ' (they disagree)' : ''}` : ''}${m.evidence < 1 ? `, × ${m.evidence} for the pace` : ''}`),
+    bar('value', m.value, `V ${m.value}`, `importance ${s.value || '3 (not set)'} of 5${s.reward ? ', reward written' : ''}`),
     bar('delay', 1 / (1 + GAMMA * m.delay), `D ${m.delay}`, next ? `days until ${next.name} lands` : 'days: no milestone ahead'),
     bar('focus', m.focus, `F ${m.focus}`, plural(s.active, 'task') + ' in progress')) : null;
   const t = s.traction;
   return h('section.goal-panel', null,
     h('div.goal-panel-head', null,
-      h('h3', null, 'Goal'),
+      h('h3', null, 'Motivation'),
       m ? h('span.motivation', { title: 'M = (E × V) / (1 + Γ × D), Temporal Motivation Theory; 0 to 100' }, h('span.label', null, 'Motivation '), h('strong', null, String(m.score))) : null,
       h('span.muted.small', null, `Traction ${TREND_LABELS[t.trend]}: ${t.recent} points in 14 days, ${t.previous} before`),
       s.streak ? h('span.streak', { title: 'Weeks in a row with a task finished' }, `${plural(s.streak, 'week')} in a row`) : null),
     m ? h('div.goal-panel-body', null, factors,
-      h('p.lever-hint', null, h('span.label', null, `Lever: ${LEVER_LABELS[m.lever].toLowerCase()}. `), LEVER_HINTS[m.lever])) : null,
-    h('div.check-in', null,
-      goal.checkInDue
-        ? h('p.small', null, h('strong', null, 'Check in on the goal: '), goal.reasons.map((r) => reasonTitles.get(r) || r).join('; '), '.')
-        : h('p.muted.small', null, s.lastCheckIn ? `Last check-in ${shortDate(s.lastCheckIn)}. Nothing asks for one now.` : 'Nothing asks for a check-in now.'),
-      checkIn),
-    goal.log.length ? h('details.goal-log', null, h('summary.small', null, `Goal log (${goal.log.length < 10 ? goal.log.length : 'latest 10'})`),
-      h('ul', null, goal.log.map((e) => h('li.small', null, h('span.muted', null, `${shortDate(e.date)} `),
-        e.field === 'check-in' ? 'check-in' : `${e.field}: ${e.from} → ${e.to}`, e.note ? h('span.muted', null, ` — ${e.note}`) : null)))) : null);
+      h('p.lever-hint', null, h('span.label', null, `Lever: ${LEVER_LABELS[m.lever].toLowerCase()}. `), LEVER_HINTS[m.lever])) : null);
 }
 
 /**

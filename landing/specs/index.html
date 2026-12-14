@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Taski file format — specs</title>
+  <meta name="description" content="What a Taski Markdown file can contain, project READMEs and tasks, as a JSON Schema.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233b6ef5'/%3E%3Cpath d='M9 16.5l4.5 4.5L23 11' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../site.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="../">
+        <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#3b6ef5"/><path d="M9 16.5l4.5 4.5L23 11" stroke="#fff" stroke-width="3.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Taski
+      </a>
+      <nav>
+        <a href="../demo/">Demo</a>
+        <a href="../app/">App</a>
+        <a href="../releases/">Download</a>
+        <a href="../specs/" aria-current="page">Specs</a>
+        <a href="https://github.com/stan-kondrat/taski">GitHub</a>
+      </nav>
+    </header>
+
+    <div class="hero spec-hero">
+      <div>
+        <h1>Taski file format</h1>
+        <p class="lede">Every project and task is a Markdown file. This is what each file can contain, written as a JSON Schema: one object per file. This page is generated from it.</p>
+        <div class="cta">
+          <a class="btn primary" href="taski.schema.json" download>Download taski.schema.json</a>
+          <a class="btn" href="#overview">Read the spec</a>
+        </div>
+        <p class="cta-note">JSON Schema draft 2020-12 · <code>$id</code> <span id="schema-id">https://stan-kondrat.github.io/taski/specs/taski.schema.json</span></p>
+      </div>
+
+      <figure class="pipeline" aria-label="How Taski reads a workspace: each Markdown file goes through a converter into one JSON object, checked against taski.schema.json; Taski puts them together for the static viewer (taski.html), the app (server.py, or taski.html with Google Drive) and the MCP server (server.py).">
+        <div class="pipe-node pipe-files">
+          <span class="flow-k">Markdown files</span>
+          <pre>README.md          <span class="k">workspace</span>
+AGENTS.md          <span class="k">rules for agents</span>
+my-project/
+  README.md        <span class="k">project</span>
+  notes.md         <span class="k">file</span>
+  tasks/
+    fix-login.md   <span class="k">task</span>
+    pricing/
+      README.md    <span class="k">task</span>
+      sheet.csv    <span class="k">file</span></pre>
+        </div>
+        <div class="pipe-arrow" aria-hidden="true">↓</div>
+        <div class="pipe-node">
+          <span class="flow-k">Converter</span>
+          <strong>Reads each file's frontmatter and sections</strong>
+          <em>Lenient: keeps values as written</em>
+        </div>
+        <div class="pipe-arrow" aria-hidden="true">↓</div>
+        <div class="pipe-node pipe-struct">
+          <span class="flow-k">One JSON object per file</span>
+          <strong>Project README or Task</strong>
+          <em>Checked against <code>taski.schema.json</code></em>
+        </div>
+        <div class="pipe-fork" aria-hidden="true"><span>↙</span><span>↓</span><span>↘</span></div>
+        <div class="pipe-split">
+          <div class="pipe-node"><strong>Static viewer</strong><em><code>taski.html</code>, read only</em></div>
+          <div class="pipe-node"><strong>Taski app</strong><em><code>server.py</code>, or <code>taski.html</code> + Google Drive</em></div>
+          <div class="pipe-node"><strong>MCP server</strong><em><code>server.py</code>, tools for AI agents</em></div>
+        </div>
+      </figure>
+    </div>
+
+    <div class="spec-layout">
+      <main id="spec" aria-live="polite">
+        <p class="note">Loading the schema…</p>
+        <noscript><p class="note">This page renders the schema with JavaScript. Without it, read <a href="taski.schema.json">taski.schema.json</a> directly.</p></noscript>
+      </main>
+      <aside class="spec-side">
+        <nav id="spec-nav" aria-label="On this page"></nav>
+      </aside>
+    </div>
+
+    <footer>
+      <a href="https://github.com/stan-kondrat/taski">Source on GitHub</a> · <a href="https://github.com/stan-kondrat/taski/blob/main/LICENSE">JSON License Plus</a> — use it for Good, not Evil, and only by humans.
+    </footer>
+  </div>
+  <script src="specs.js"></script>
+</body>
+</html>

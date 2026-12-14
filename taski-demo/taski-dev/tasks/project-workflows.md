@@ -1,9 +1,8 @@
 ---
-type: task
 status: review
 priority: normal
 created: 2026-10-31
-tags: ui, format
+labels: ui, format
 milestone: MVP
 epic: Format
 started: 2026-11-01

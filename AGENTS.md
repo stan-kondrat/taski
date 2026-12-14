@@ -23,12 +23,21 @@
 - `server.py`: standard library only. It binds to 127.0.0.1, keeps every path inside
   the workspace root (symlinks included), writes atomically and refuses stale writes.
 - The motivation engine exists twice: `taski_src/motivation.js` for the app and its Python
-  twin in `server.py` for the MCP tools `whats_next`, `review_project` and `goal_review`. Change
-  both together (rules, weights, wording), so agents and the app always agree. Goal log lines are
-  written by `setProjectFields` (projects.js) and `set_goal`/`plan_milestone` (server.py) in the same format.
+  twin in `server.py` for the MCP tool `read_project` with `review: true`. Change both together (rules,
+  weights, wording), so agents and the app always agree.
+- The MCP tools follow the spec: create/read/update/delete for projects and tasks, named by path
+  (`homelab/home-automation`, a task `homelab/k3s-cluster`), with the spec's field names, plus the file tools.
+  Their deletes are soft: `Workspace.trash` moves things to `_trash/<time>/<path>`; folders starting with `_` are
+  never projects (in `project_parents` as in `loadWorkspace`).
 - Projects are found the same way in both: `loadWorkspace` (projects.js) and `Workspace.project_parents`
   (server.py). A project is named by its folder path; sub-projects are the folders a project README lists
-  under `## Sub-projects` (or `## Projects`), wherever they are, and `parent:` wins over those lists.
+  in its `projects` field or under `## Projects`, wherever they are; a top-level folder the root does not
+  list counts when it has a `tasks/` folder. The root is a project (path `""`, the top-level projects'
+  parent) when it has tasks of its own (`rootIsProject` / `Workspace.root_is_project`), so the workspace may
+  be any project's folder. Paths join with `join` / `wpath`, which leave out the empty root.
+- The file format is `schema/taski.schema.json` (rendered at `/specs/`), and only that: no older key names
+  or formats are read. Fields that may also be sections (milestones, epics, `## Motivation`, relations,
+  lists) keep the place the file uses. Change the schema, both twins and `taski-demo/AGENTS.md` together.
 - Storage adapters (`taski_src/storage/`) move raw text only. Task and project meaning
   lives in `markdown.js`, `tasks.js`, `projects.js` and `files.js`.
 - Edits to Markdown files must change only the lines they need. Never rewrite a whole

@@ -1,20 +1,19 @@
 ---
-type: project
 status: active
-statuses: backlog, todo, doing, review, done, cancelled
-active-statuses: doing, review
-labels: ui, format, drive, deploy, release
+task-statuses-open: todo, doing, review
+task-statuses-closed: done, cancelled
+task-labels: ui, format, drive, deploy, release
 milestones: MVP (2026-11-30), 1.0
 epics: Format, Planning
-value: 5
-confidence: 4
-reward: A task manager I trust with my own projects
+motivation-importance: 5
+motivation-confidence: 4
+motivation-reward: A task manager I trust with my own projects
 ---
 
 # Taski development
 
 Taski's own roadmap, kept as Taski files. This project has its own task statuses
-(backlog → todo → doing → review → done), labels and milestones, set in this README's frontmatter.
+(todo → doing → review → done), labels and milestones, set in this README's frontmatter.
 
 ## Tasks
 
@@ -32,6 +31,3 @@ Taski's own roadmap, kept as Taski files. This project has its own task statuses
 - [Project instructions for agents](./AGENTS.md)
 - [Taski on GitHub](https://github.com/stan-kondrat/taski)
 
-## Goal log
-
-- 2026-11-10 check-in — on track for the MVP, docs left

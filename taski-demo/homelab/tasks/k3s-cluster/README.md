@@ -1,10 +1,9 @@
 ---
-type: task
 status: doing
 priority: high
 due: 2026-11-09
 created: 2026-10-20
-tags: kubernetes, raspberry-pi
+labels: kubernetes, raspberry-pi
 effort: L
 started: 2026-10-21
 ---

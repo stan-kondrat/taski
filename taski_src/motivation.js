@@ -2,7 +2,7 @@
 // goal, and what small change could restart it. Pure functions of the loaded workspace and a date:
 // the same files and the same day always give the same answer, so a ranking can be explained and
 // trusted. No DOM, no storage, no AI. AI agents read the same results through Taski's MCP tools
-// (whats_next, review_project, goal_review), computed by the Python twin of this file in server.py:
+// (read_project with review), computed by the Python twin of this file in server.py:
 // change both together.
 //
 // Goal first: priority, milestones, due dates and blockers decide most of a task's score. Motivation
@@ -38,16 +38,12 @@ const MAX_ACTIVE = 3;
 const WEEKS = 8;
 /** Weeks looked back for the streak of weeks with something finished. */
 const STREAK_WEEKS = 52;
-/** Days without a goal log entry before a project with a goal is due for a check-in. */
-const CHECK_IN_DAYS = 30;
-/** Days after a check-in (any goal log entry) during which no new check-in is asked for, whatever the reasons. */
-const CHECK_IN_QUIET_DAYS = 7;
-/** Times a milestone date may move before it counts as slipping. */
-const MAX_SLIPS = 2;
 /** Γ: how much each day of delay weakens motivation (at 50 days, M is halved). */
 const GAMMA = 0.02;
 /** D when there is no next milestone to look forward to. */
 const NO_MILESTONE_DAYS = 60;
+/** Fit (pace ÷ pace needed) at which the on-track score reaches 2, 3, 4 and 5; below the first it is 1. */
+const ON_TRACK_FITS = [0.4, 0.7, 1, 1.5];
 
 /** Points a task's score gets for each reason. */
 const WEIGHTS = {
@@ -141,8 +137,17 @@ function isOpenTask(p, t) {
  * @param {Task} t
  */
 function isReady(p, t) {
-  const kind = statusKind(p.workflow, t.status);
-  return kind !== 'closed' && !isBlocked(t) && !(kind === 'open' && WAITING_RE.test(t.status));
+  return statusKind(p.workflow, t.status) !== 'closed' && !isBlocked(t) && !WAITING_RE.test(t.status);
+}
+
+/**
+ * Whether a task is being worked on: in an open status after the first, but not one that waits on something
+ * (`blocked`, `waiting`, `on hold`). The Python twin is is_working in server.py.
+ * @param {Project} p
+ * @param {Task} t
+ */
+function isWorking(p, t) {
+  return statusKind(p.workflow, t.status) === 'active' && !WAITING_RE.test(t.status);
 }
 
 /**
@@ -208,7 +213,6 @@ function priorityRankOrNone(p, t) {
  * @property {number} daysLate      Days the projection is after the date (0 when on track).
  * @property {number} added         Points of its tasks created in the last TRACTION_DAYS days (scope added).
  * @property {number} doneRecently  Points of its tasks finished in the last TRACTION_DAYS days.
- * @property {number} slips         Times its date moved later (from the goal log).
  * @property {string} reached       Day the last task was finished when it is done, else empty.
  * @property {Fix | null} fix       Ways to make the date, when late or overdue.
  * @property {{day: string, points: number, tasks: number}[]} burnup  Done so far, one point per finishing day.
@@ -266,7 +270,7 @@ function milestoneForecast(p, m, today, pace) {
     // Cut: what the pace cannot reach by the date; only possible while the date is ahead.
     const cutPoints = state === 'late' ? Math.ceil(pointsLeft - pace * Math.max(daysLeft, 0)) : 0;
     const candidates = tasks
-      .filter((t) => isOpenTask(p, t) && statusKind(p.workflow, t.status) !== 'active')
+      .filter((t) => isOpenTask(p, t) && !isWorking(p, t))
       .sort((a, b) => priorityRankOrNone(p, b) - priorityRankOrNone(p, a) || pointsOf(p, b) - pointsOf(p, a) || a.title.localeCompare(b.title));
     /** @type {string[]} */
     const cutTasks = [];
@@ -278,7 +282,6 @@ function milestoneForecast(p, m, today, pace) {
     }
     fix = { moveTo: projected, cutPoints: cut >= cutPoints ? cutPoints : 0, cutTasks: cut >= cutPoints ? cutTasks : [] };
   }
-  const slips = (p.goalLog || []).filter((e) => e.field === `${m.name} due` && e.from && e.to && e.to > e.from).length;
   return {
     name: m.name,
     due: m.due,
@@ -297,7 +300,6 @@ function milestoneForecast(p, m, today, pace) {
     daysLate: projected && m.due && projected > m.due ? daysBetween(m.due, projected) : 0,
     added: tasks.filter((t) => recent(t.created)).reduce((n, t) => n + pointsOf(p, t), 0),
     doneRecently: done.filter((t) => recent(t.finished)).reduce((n, t) => n + pointsOf(p, t), 0),
-    slips,
     reached: state === 'done' && burnup.length ? burnup[burnup.length - 1].day : '',
     fix,
     burnup,
@@ -324,6 +326,8 @@ function milestoneForecast(p, m, today, pace) {
  * @property {number} score       M × 100, 0 to 100.
  * @property {number} expectancy  E, 0 to 1: confidence ÷ 5 (3 when not set) × evidence.
  * @property {number} evidence    How the pace backs the confidence, 0.5 to 1.
+ * @property {number | null} onTrack  What the pace says about the confidence, 1 to 5 on the same scale (ON_TRACK_FITS);
+ *   null without a dated next milestone or a pace to judge by.
  * @property {number} value       V, 0 to 1: value ÷ 5 (3 when not set), + 0.1 with a written reward.
  * @property {number} delay       D, days until the next milestone lands (projected, else due).
  * @property {number} gamma       Γ, GAMMA × (1 + scatter).
@@ -361,8 +365,6 @@ function milestoneForecast(p, m, today, pace) {
  * @property {number} value          0 when not set.
  * @property {number} confidence     0 when not set.
  * @property {string} reward
- * @property {string} lastCheckIn    Date of the latest goal log entry, or empty.
- * @property {number | null} daysSinceCheckIn
  * @property {Motivation | null} motivation  null for inactive and finished projects.
  */
 
@@ -398,7 +400,6 @@ function projectSignals(p, today) {
 
   const milestones = p.milestones.filter((m) => m.listed).map((m) => milestoneForecast(p, m, today, pace));
   const nextMilestone = milestones.find((f) => f.state !== 'done' && f.state !== 'empty') || null;
-  const lastCheckIn = (p.goalLog || []).map((e) => e.date).filter((d) => d <= today).sort().pop() || '';
 
   /** @type {Signals} */
   const s = {
@@ -407,8 +408,8 @@ function projectSignals(p, today) {
     healthReason: '',
     open: open.length,
     ready: open.filter((t) => isReady(p, t)).length,
-    active: open.filter((t) => statusKind(p.workflow, t.status) === 'active').length,
-    blocked: open.filter((t) => !isReady(p, t) && statusKind(p.workflow, t.status) !== 'active').length,
+    active: open.filter((t) => isWorking(p, t)).length,
+    blocked: open.filter((t) => !isReady(p, t) && !isWorking(p, t)).length,
     overdue: open.filter((t) => t.due && t.due < today).length,
     lastFinished,
     daysSinceFinished: lastFinished ? ago(lastFinished) : null,
@@ -424,14 +425,12 @@ function projectSignals(p, today) {
     wins: inLast(0, 7).sort((a, b) => b.finished.localeCompare(a.finished) || a.title.localeCompare(b.title)),
     weeks,
     largeWithoutSteps: open.filter((t) => isLargeWithoutSteps(p, t)),
-    stuck: open.filter((t) => statusKind(p.workflow, t.status) === 'active' && t.started && ago(t.started) > STUCK_DAYS),
+    stuck: open.filter((t) => isWorking(p, t) && t.started && ago(t.started) > STUCK_DAYS),
     milestones,
     nextMilestone,
     value: p.value || 0,
     confidence: p.confidence || 0,
     reward: p.reward || '',
-    lastCheckIn,
-    daysSinceCheckIn: lastCheckIn ? ago(lastCheckIn) : null,
     motivation: null,
   };
   Object.assign(s, health(p, s));
@@ -473,6 +472,7 @@ function motivation(s, today) {
   const next = s.nextMilestone;
   const fit = next ? next.fit : null;
   const evidence = fit !== null ? Math.min(1, Math.max(0.5, fit)) : s.health === 'stagnating' || s.health === 'abandoned' ? 0.6 : 1;
+  const onTrack = fit !== null && next && next.pace > 0 ? 1 + ON_TRACK_FITS.filter((f) => fit >= f).length : null;
   const expectancy = round2(((s.confidence || 3) / 5) * evidence);
   const value = round2(Math.min(1, (s.value || 3) / 5 + (s.reward ? 0.1 : 0)));
   const landing = next ? next.projected || next.due : '';
@@ -484,7 +484,7 @@ function motivation(s, today) {
   /** @type {Motivation['lever']} */
   let lever = 'expectancy';
   for (const k of /** @type {const} */ (['value', 'delay', 'focus'])) if (factors[k] < factors[lever]) lever = k;
-  return { score: Math.round((100 * expectancy * value) / (1 + gamma * delay)), expectancy, evidence: round2(evidence), value, delay, gamma, focus, lever };
+  return { score: Math.round((100 * expectancy * value) / (1 + gamma * delay)), expectancy, evidence: round2(evidence), onTrack, value, delay, gamma, focus, lever };
 }
 
 // ---------- insights ----------
@@ -494,7 +494,7 @@ function motivation(s, today) {
  * @typedef {Object} Insight
  * @property {string} id         Stable rule id, e.g. `progress-starvation`.
  * @property {number} severity   3 high, 2 medium, 1 low.
- * @property {boolean} goal      Whether it questions the goal or the plan (a reason to check in), not only the work.
+ * @property {boolean} goal      Whether it questions the goal or the plan, not only the work.
  * @property {string} title
  * @property {string} detail     The facts behind it.
  * @property {string} suggestion
@@ -522,7 +522,7 @@ function projectInsights(p, s, today, limit = 3) {
 
   if (s.health === 'abandoned') {
     add('possibly-abandoned', 2, true, `Nothing happened for ${s.daysSinceActivity} days`,
-      s.value ? `Value is ${s.value} of 5, and ${s.open} tasks are still open.` : `No value is set, and ${s.open} tasks are still open.`,
+      s.value ? `Importance is ${s.value} of 5, and ${s.open} tasks are still open.` : `No importance is set, and ${s.open} tasks are still open.`,
       s.value ? 'Decide: pause the project, or pick one task for this week.' : 'Decide: pause the project, or set its value and pick one task for this week.');
   }
 
@@ -544,13 +544,6 @@ function projectInsights(p, s, today, limit = 3) {
       p.tasks.filter((t) => fix.cutTasks.includes(t.path)));
   }
 
-  const slipping = s.milestones.find((f) => f.state !== 'done' && f.slips >= MAX_SLIPS);
-  if (slipping) {
-    add('date-slipping', 2, true, `${slipping.name}'s date moved ${slipping.slips} times`,
-      `It is due ${slipping.due || 'with no date'} now; each move pushed it later.`,
-      'Cut scope to fit the date instead of moving it again.');
-  }
-
   const next = s.nextMilestone;
   // Only when some of it is older than the window: a brand-new milestone is all "added".
   if (next && next.added >= 3 && next.added > next.doneRecently && next.added < next.points) {
@@ -562,7 +555,7 @@ function projectInsights(p, s, today, limit = 3) {
   if (s.health === 'stagnating' && valued) {
     const win = smallestWin(p, ready, s);
     add('progress-starvation', s.value >= 4 ? 3 : 2, false, `No progress for ${s.daysSinceFinished ?? s.daysSinceActivity} days`,
-      `${s.value ? `Value is ${s.value} of 5, but` : 'Still'} no task was finished${s.lastFinished ? ` since ${s.lastFinished}` : ' yet'}.`,
+      `${s.value ? `Importance is ${s.value} of 5, but` : 'Still'} no task was finished${s.lastFinished ? ` since ${s.lastFinished}` : ' yet'}.`,
       win ? `Finish one small task with a visible result: "${win.title}".` : 'Pick or write one task you can finish today.', win ? [win] : []);
   }
 
@@ -595,19 +588,13 @@ function projectInsights(p, s, today, limit = 3) {
   }
 
   if (s.value >= 4 && !s.reward) {
-    add('reward-unclear', 1, true, 'The reward is not written down', `Value is ${s.value} of 5, but what finishing gives you is not said.`,
-      'Write one line in Settings › Goal › Reward: what you get when this is done.');
+    add('reward-unclear', 1, true, 'The reward is not written down', `Importance is ${s.value} of 5, but what finishing gives you is not said.`,
+      'Write one line in Settings › Motivation › Reward: what you get when this is done.');
   }
 
   if (s.confidence && s.confidence <= 2) {
     add('low-confidence', 1, true, 'Low confidence you can reach the goal', `Confidence is ${s.confidence} of 5.`,
       'Next, pick the task that would most reduce the doubt: a test, a question, a prototype.');
-  }
-
-  if ((s.value || s.confidence) && (s.daysSinceCheckIn === null || s.daysSinceCheckIn >= CHECK_IN_DAYS)) {
-    add('goal-check-in', 1, true, s.lastCheckIn ? `Goal not checked for ${s.daysSinceCheckIn} days` : 'Goal never checked',
-      s.lastCheckIn ? `The last goal log entry is from ${s.lastCheckIn}.` : 'The goal log is empty.',
-      `Check in: is the confidence still ${s.confidence || 'unset'} of 5, and is the reward still worth it?`);
   }
 
   return out.sort((a, b) => b.severity - a.severity).slice(0, limit);
@@ -625,24 +612,6 @@ function smallestWin(p, ready, s) {
     Number(b.milestone === s.nextMilestone?.name) - Number(a.milestone === s.nextMilestone?.name) ||
     priorityRankOrNone(p, a) - priorityRankOrNone(p, b));
   return byPoints[0] || null;
-}
-
-// ---------- goal review ----------
-
-/**
- * The goal side of a project, for a check-in: whether one is due and why (the goal rules that fire).
- * A check-in (any goal log entry) answers the reasons for CHECK_IN_QUIET_DAYS days: none is due meanwhile.
- * @typedef {Object} GoalReview
- * @property {boolean} checkInDue
- * @property {string[]} reasons   Ids of the goal insights that fire, most severe first.
- * @property {import('./tasks.js').GoalLogEntry[]} log  The goal log, newest first (at most 10).
- */
-
-/** @param {Project} p @param {Signals} s @param {string} today @returns {GoalReview} */
-function goalReview(p, s, today) {
-  const reasons = projectInsights(p, s, today, 100).filter((i) => i.goal).map((i) => i.id);
-  const quiet = s.daysSinceCheckIn !== null && s.daysSinceCheckIn < CHECK_IN_QUIET_DAYS;
-  return { checkInDue: reasons.length > 0 && !quiet, reasons, log: [...(p.goalLog || [])].reverse().slice(0, 10) };
 }
 
 // ---------- ranking ----------
@@ -689,7 +658,7 @@ function rankTasks(p, s, today) {
     }
     const waiting = t.relations.blocks.filter((r) => !r.closed).length;
     if (waiting) add(Math.min(WEIGHTS.unblocksEach * waiting, WEIGHTS.unblocksMax), `unblocks ${plural(waiting, 'task')}`);
-    if (statusKind(p.workflow, t.status) === 'active') add(WEIGHTS.inProgress, t.started ? `in progress since ${t.started}` : 'in progress');
+    if (isWorking(p, t)) add(WEIGHTS.inProgress, t.started ? `in progress since ${t.started}` : 'in progress');
     if (stuckProject && isSmall(p, t)) add(WEIGHTS.smallWin, 'small, visible result');
     if (isLargeWithoutSteps(p, t)) add(WEIGHTS.largeNoSteps, 'large, no steps yet');
     // Value multiplies what the task is worth; shown as its own part so the reasons can name it.
@@ -709,7 +678,6 @@ function rankTasks(p, s, today) {
  * @property {Signals} signals
  * @property {Insight[]} insights  The first 3.
  * @property {Suggestion[]} next   Ranked tasks, best first.
- * @property {GoalReview} goal
  */
 
 /**
@@ -723,7 +691,7 @@ function analyze(ws, today, { limit = 5, perProject = 2 } = {}) {
   /** @type {ProjectReport[]} */
   const projects = ws.projects.filter((p) => p.status !== 'archived').map((project) => {
     const signals = projectSignals(project, today);
-    return { project, signals, insights: projectInsights(project, signals, today), next: rankTasks(project, signals, today), goal: goalReview(project, signals, today) };
+    return { project, signals, insights: projectInsights(project, signals, today), next: rankTasks(project, signals, today) };
   });
   const next = projects.flatMap((r) => r.next.slice(0, perProject)).sort((a, b) => b.score - a.score).slice(0, limit);
   const all = projects.map((r) => r.signals);
@@ -743,7 +711,7 @@ function analyze(ws, today, { limit = 5, perProject = 2 } = {}) {
 }
 
 Taski.motivation = {
-  WEIGHTS, LEVER_HINTS, STAGNANT_DAYS, ABANDONED_DAYS, STUCK_DAYS, PACE_DAYS, TRACTION_DAYS, CHECK_IN_DAYS, CHECK_IN_QUIET_DAYS, GAMMA,
-  daysBetween, addDays, isDelivered, isReady, pointsOf, milestoneForecast, projectSignals, projectInsights, goalReview, rankTasks, analyze,
+  WEIGHTS, LEVER_HINTS, STAGNANT_DAYS, ABANDONED_DAYS, STUCK_DAYS, PACE_DAYS, TRACTION_DAYS, GAMMA, ON_TRACK_FITS,
+  daysBetween, addDays, isDelivered, isReady, isWorking, pointsOf, milestoneForecast, projectSignals, projectInsights, rankTasks, analyze,
 };
 })(window.Taski = window.Taski || {});

@@ -1,9 +1,8 @@
 ---
-type: task
 status: todo
 priority: low
 created: 2026-10-22
-tags: writing
+labels: writing
 ---
 
 # Blog post: "A GPT in 300 lines"

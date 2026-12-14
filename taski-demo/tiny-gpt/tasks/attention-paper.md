@@ -1,9 +1,8 @@
 ---
-type: task
 status: done
 priority: normal
 created: 2026-10-03
-tags: reading, theory
+labels: reading, theory
 effort: S
 started: 2026-10-03
 finished: 2026-10-09

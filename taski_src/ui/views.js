@@ -36,8 +36,7 @@ const goals = Taski.goals;
  * @property {(task: import('../tasks.js').Task, text: string) => Promise<void>} saveTaskText
  * @property {(project: import('../projects.js').Project, title: string, singleFile: boolean, extra?: Partial<import('../tasks.js').Task> & {description?: string}) => Promise<void>} createTask
  * @property {(title: string, parent?: string) => Promise<void>} createProject
- * @property {(project: import('../projects.js').Project, fields: Record<string, string>, opts?: {note?: string, checkIn?: boolean}) => Promise<void>} setProjectFields
- *   Goal changes (value, confidence, reward, milestone dates) also go to the README's goal log, with `note`.
+ * @property {(project: import('../projects.js').Project, fields: Record<string, string>) => Promise<void>} setProjectFields
  * @property {(path: string, text: string, rev: string) => Promise<void>} saveFile
  * @property {(task: import('../tasks.js').Task, key: string, value: string) => Promise<void>} setField
  * @property {(task: import('../tasks.js').Task, n: number, done: boolean) => Promise<void>} setCheck
@@ -571,7 +570,7 @@ function overviewView(ctx) {
           const lastDone = sig ? (sig.daysSinceFinished === null ? 'nothing finished yet' : sig.daysSinceFinished === 0 ? 'last done today' : `last done ${sig.daysSinceFinished}d ago`) : '';
           return h(`li.card${p.status === 'archived' ? '.archived' : ''}`, null,
             h('div.card-head', null, h('a', { href: projectHref(p.path) }, h('strong', null, p.title)), sig ? goals.healthBadge(sig) : null),
-            sig && sig.health !== 'inactive' ? h('span.muted.small', null, p.value ? [goals.dots(p.value, 'Value'), ' · '] : null, lastDone) : null,
+            sig && sig.health !== 'inactive' ? h('span.muted.small', null, p.value ? [goals.dots(p.value, 'Importance'), ' · '] : null, lastDone) : null,
             sig && sig.health !== 'inactive' ? goals.weekBars(sig.weeks, { height: 18, barWidth: 10 }) : null,
             h('span.muted', null, `${open.length} open · ${p.tasks.length - open.length} closed`),
             next && nextProgress
@@ -597,21 +596,22 @@ function projectSettings(ctx, project, open) {
   const input = (/** @type {string} */ value, /** @type {string} */ placeholder) =>
     /** @type {HTMLInputElement} */ (h('input', { type: 'text', value, placeholder, disabled: !ctx.storage.canWrite }));
   const status = /** @type {HTMLSelectElement} */ (select(project.status, ['active', 'paused', 'archived'], { disabled: !ctx.storage.canWrite }));
-  const statuses = input(fm.get('statuses') || '', DEFAULT_WORKFLOW.statuses.join(', '));
-  const active = input(fm.get('active-statuses') || '', [...wf.active].join(', ') || 'none');
-  const closed = input(fm.get('closed-statuses') || '', [...wf.closed].join(', '));
-  const labels = input(fm.get('labels') || '', 'bug, idea, research');
-  const milestones = input(fm.get('milestones') || '', 'MVP (2026-12-01), Beta, 1.0');
-  const epics = input(fm.get('epics') || '', 'Auth, Billing, Onboarding');
-  const priorities = input(fm.get('priorities') || '', wf.priorities.join(', '));
-  const efforts = input(fm.get('efforts') || '', DEFAULT_EFFORTS);
+  const { OPEN_STATUSES, CLOSED_STATUSES } = Taski.tasks;
+  const openStatuses = input(fm.get('task-statuses-open') || '', OPEN_STATUSES.join(', '));
+  const closed = input(fm.get('task-statuses-closed') || '', CLOSED_STATUSES.join(', '));
+  const labels = input(fm.get('task-labels') || '', 'bug, idea, research');
+  const listedMilestones = formatMilestones(project.milestones.filter((m) => m.listed));
+  const listedEpics = project.epics.filter((e) => e.listed).map((e) => e.name).join(', ');
+  const milestones = input(listedMilestones, 'MVP (2026-12-01), Beta, 1.0');
+  const epics = input(listedEpics, 'Auth, Billing, Onboarding');
+  const priorities = input(fm.get('task-priorities') || '', wf.priorities.join(', '));
+  const efforts = input(fm.get('task-efforts') || '', DEFAULT_EFFORTS);
   const rating = (/** @type {number} */ value, /** @type {string[]} */ names) => /** @type {HTMLSelectElement} */ (h('select', { disabled: !ctx.storage.canWrite },
     h('option', { value: '', selected: !value }, '— not set'),
     SCALE.map((n, i) => h('option', { value: n, selected: value === i + 1 }, `${n} · ${names[i]}`))));
   const value = rating(project.value, ['nice to have', 'minor', 'useful', 'important', 'essential']);
   const confidence = rating(project.confidence, ['unlikely', 'doubtful', 'maybe', 'likely', 'sure']);
-  const reward = input(fm.get('reward') || '', '20 paying users, about $180 a month');
-  const goalNote = input('', 'Why the goal or a date changed (optional)');
+  const reward = input(project.reward, '20 paying users, about $180 a month');
   // A project cannot sit under itself or under one of its own sub-projects.
   const tree = Taski.projects.projectTree(ctx.workspace.projects);
   const below = new Set();
@@ -638,32 +638,33 @@ function projectSettings(ctx, project, open) {
       }
       form.classList.add('busy');
       try {
-        // Leave a field out of the README while it says the same as the default.
+        // Leave a field out of the README while it says the same as the default. Milestones and epics are only
+        // written when they changed, so a README that lists them under ## Milestones or ## Epics keeps its lists.
+        const nextMilestones = formatMilestones(milestonesFrom(new Map([['milestones', milestones.value]])));
+        const nextEpics = epicsFrom(new Map([['epics', epics.value]])).map((e) => e.name).join(', ');
         await ctx.setProjectFields(project, {
           status: status.value === 'active' && !fm.has('status') ? '' : status.value,
-          statuses: splitList(statuses.value).join(', '),
-          'active-statuses': splitList(active.value).join(', '),
-          'closed-statuses': splitList(closed.value).join(', '),
-          labels: splitList(labels.value).join(', '),
-          priorities: nextPriorities.join(', '),
-          milestones: formatMilestones(milestonesFrom(new Map([['milestones', milestones.value]]))),
-          epics: epicsFrom(new Map([['epics', epics.value]])).map((e) => e.name).join(', '),
-          parent: parent.value,
-          value: value.value,
-          confidence: confidence.value,
-          reward: reward.value.replace(/\s+/g, ' '),
-          efforts: splitList(efforts.value).join(', '),
-        }, { note: goalNote.value.replace(/\s+/g, ' ').trim() });
+          'task-statuses-open': splitList(openStatuses.value).join(', '),
+          'task-statuses-closed': splitList(closed.value).join(', '),
+          'task-labels': splitList(labels.value).join(', '),
+          'task-priorities': nextPriorities.join(', '),
+          ...(nextMilestones !== listedMilestones ? { milestones: nextMilestones } : {}),
+          ...(nextEpics !== listedEpics ? { epics: nextEpics } : {}),
+          'motivation-importance': value.value,
+          'motivation-confidence': confidence.value,
+          'motivation-reward': reward.value.replace(/\s+/g, ' '),
+          'task-efforts': splitList(efforts.value).join(', '),
+        });
+        if (parent.value !== project.parent) await ctx.setProjectFields(project, { parent: parent.value });
       } finally {
         form.classList.remove('busy');
       }
     },
   },
   h('label', null, 'Project status', status),
-  h('label.wide', null, 'Task statuses, in order', statuses,
-    h('span.hint', null, 'Comma-separated. New tasks get the first one that is neither in progress nor closed.')),
-  h('label', null, 'In progress', active, h('span.hint', null, 'Shown under Focus.')),
-  h('label', null, 'Closed', closed, h('span.hint', null, 'Finished; hidden from open tasks.')),
+  h('label.wide', null, 'Open statuses, in board order', openStatuses,
+    h('span.hint', null, `Comma-separated. New tasks start in the first one; the ones after it count as in progress (Focus). Empty uses ${OPEN_STATUSES.join(', ')}.`)),
+  h('label.wide', null, 'Closed statuses', closed, h('span.hint', null, `Finished; hidden from open tasks. Empty uses ${CLOSED_STATUSES.join(', ')}.`)),
   h('label.wide', null, 'Labels', labels, h('span.hint', null, 'Suggested when labelling tasks. Labels tasks already use are added automatically.')),
   h('label.wide', null, 'Priorities, in order', priorities,
     h('span.hint', null, `Comma-separated, highest first; the position is the rank (1, 2, …). Tasks can also have no priority. Empty uses ${DEFAULT_WORKFLOW.priorities.join(', ')}.`), presetBtn),
@@ -672,14 +673,12 @@ function projectSettings(ctx, project, open) {
   h('label.wide', null, 'Epics', epics,
     h('span.hint', null, 'What: themes or large features, comma-separated, no dates. Tasks pick one in their Epic field (sub-projects too); an epic can span several milestones.')),
   h('label.wide', null, 'Effort sizes', efforts,
-    h('span.hint', null, `Like story points: each size with the points it counts for, smallest first (XS=1, S=2, M=3, L=5, XL=8), or plain numbers (1, 2, 3, 5, 8). Empty uses ${DEFAULT_EFFORTS}. Charts can count points done, not only tasks.`)),
-  h('h3.wide', null, 'Goal'),
-  h('label', null, 'Value', value, h('span.hint', null, 'How much the result matters to you.')),
+    h('span.hint', null, `Like story points: each size with the points it counts for, smallest first (XS=1, S=2, M=3, L=5, XL=8), or plain numbers (1, 2, 3, 5, 8). Points are whole numbers from 1 to 10. Empty uses ${DEFAULT_EFFORTS}. Charts can count points done, not only tasks.`)),
+  h('h3.wide', null, 'Motivation'),
+  h('label', null, 'Importance', value, h('span.hint', null, 'How much the result matters to you.')),
   h('label', null, 'Confidence', confidence, h('span.hint', null, 'How sure you are that you can reach it.')),
   h('label.wide', null, 'Reward', reward,
-    h('span.hint', null, 'What finishing gives you, in one line. Rewards of single milestones go in the README, under ## Milestones: "- MVP: waitlist open".')),
-  h('label.wide', null, 'Why it changed', goalNote,
-    h('span.hint', null, 'A change of value, confidence, reward or a milestone date is written to the README\'s ## Goal log with today\'s date and this note, so you can see how the goal moved.')),
+    h('span.hint', null, 'What finishing gives you, in one line. Notes on single milestones go in the README, under ## Milestones: "- MVP: waitlist open".')),
   h('label.wide', null, 'Parent project', parent,
     h('span.hint', null, 'Where: make this a sub-project of another project. It keeps its own statuses, milestones and epics, and shows under the parent in the sidebar.')),
   ctx.storage.canWrite ? h('div.actions', null, h('button.primary', { type: 'submit' }, 'Save settings'),
@@ -1194,10 +1193,7 @@ function projectOverview(ctx, project, report, day, ui, about) {
   };
   drawMilestones();
   const open = project.tasks.filter((t) => isOpen(t, project)).length;
-  const reasonTitles = new Map(Taski.motivation.projectInsights(report.project, s, day, 100).map((i) => [i.id, i.title]));
-  const goalPanel = s.motivation || report.goal.log.length || report.goal.checkInDue
-    ? goals.goalPanel(s, report.goal, { checkIn: ctx.storage.canWrite ? checkInForm(ctx, project) : null, reasonTitles })
-    : null;
+  const goalPanel = s.motivation ? goals.goalPanel(s) : null;
   return h('div.project-overview', null,
   h('section.panel.goals', null,
   h('div.goals-head', null, goals.healthBadge(s), h('span.muted.small.reason', null, s.healthReason),
@@ -1214,31 +1210,6 @@ function projectOverview(ctx, project, report, day, ui, about) {
     ? h('section.goal-milestones', null, h('h3', null, 'Milestones', h('span.muted.small.h-note', null, ' points done toward each, and what it unlocks')), questsBox, chartBox)
     : h('p.muted.small', null, 'Add milestones in Settings to see a goal chart: what is left, by when, and what it unlocks.')),
   about);
-}
-
-/**
- * A goal check-in: confirm or change the confidence, with a note; written to the README's goal log.
- * @param {ViewContext} ctx
- * @param {import('../projects.js').Project} project
- */
-function checkInForm(ctx, project) {
-  const names = ['unlikely', 'doubtful', 'maybe', 'likely', 'sure'];
-  const confidence = /** @type {HTMLSelectElement} */ (h('select', { 'aria-label': 'Confidence' },
-    h('option', { value: '', selected: !project.confidence }, 'confidence not set'),
-    SCALE.map((n, i) => h('option', { value: n, selected: project.confidence === i + 1 }, `confidence ${n} · ${names[i]}`))));
-  const note = /** @type {HTMLInputElement} */ (h('input', { type: 'text', placeholder: 'How is it going? (optional)', 'aria-label': 'Check-in note' }));
-  const form = /** @type {HTMLFormElement} */ (h('form.check-in-form', {
-    onsubmit: async (/** @type {Event} */ e) => {
-      e.preventDefault();
-      form.classList.add('busy');
-      try {
-        await ctx.setProjectFields(project, { confidence: confidence.value }, { note: note.value.replace(/\s+/g, ' ').trim(), checkIn: true });
-      } finally {
-        form.classList.remove('busy');
-      }
-    },
-  }, confidence, note, h('button', { type: 'submit' }, 'Check in')));
-  return form;
 }
 
 /**
@@ -1807,7 +1778,7 @@ function taskView(ctx, task, project, ui) {
     input.addEventListener('change', () => ctx.setCheck(task, Number(input.dataset.check), input.checked));
   }
 
-  const known = new Set(['type', 'status', 'priority', 'due', 'created', 'started', 'finished', 'effort', 'tags', 'milestone', 'epic', ...Object.values(RELATION_FIELDS)]);
+  const known = new Set(['title', 'status', 'priority', 'due', 'created', 'started', 'finished', 'effort', 'labels', 'milestone', 'epic', 'files', ...Object.values(RELATION_FIELDS)]);
   const wf = workflowOf(project);
   const dateInput = (/** @type {string} */ key, /** @type {string} */ value) => h('input', { type: 'date', value, disabled: w, onchange: field(key) });
   const took = durationNote(task);
